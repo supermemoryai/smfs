@@ -183,15 +183,11 @@ class SupermemoryVolume:
         assert_writable(ValidationCtx(path=path, intent="addDoc", path_index=self.path_index))
 
         existing = self.path_index.resolve(path)
+        created = False
+        doc_id = ""
+        server_status = "unknown"
         try:
-            if existing:
-                resp = await self.client.documents_update(self.namespace, existing, {
-                    "content": content,
-                    "filepath": path,
-                })
-                doc_id = resp.get("id", existing)
-                server_status = resp.get("status", "unknown")
-            else:
+            if not existing:
                 params: dict[str, Any] = {
                     "content": content,
                     "id": str(uuid4()),
@@ -200,12 +196,33 @@ class SupermemoryVolume:
                 task_type = self._pending_task_type(path)
                 if task_type:
                     params["taskType"] = task_type
-                resp = await self.client.documents_add(self.namespace, params)
-                doc_id = resp["id"]
+                try:
+                    resp = await self.client.documents_add(self.namespace, params)
+                    doc_id = resp["id"]
+                    server_status = resp.get("status", "unknown")
+                    created = True
+                except Exception as err:
+                    # The path index only holds files this session has seen.
+                    # A conflict on create means the server already has a
+                    # document at this path (one made before the session, or
+                    # by another writer), so this write is an overwrite of
+                    # that document.
+                    response = getattr(err, "response", None)
+                    if getattr(response, "status_code", None) != 409:
+                        raise
+                    existing = await self._lookup_doc_id(path)
+                    if not existing:
+                        raise
+            if existing:
+                resp = await self.client.documents_update(self.namespace, existing, {
+                    "content": content,
+                    "filepath": path,
+                })
+                doc_id = resp.get("id", existing)
                 server_status = resp.get("status", "unknown")
         except Exception as err:
             raise eio(f"add_doc({path}): {err}") from err
-        if not existing:
+        if created:
             await self._apply_pending_memory_paths()
 
         status = _normalize_status(server_status)

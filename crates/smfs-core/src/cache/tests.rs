@@ -1216,3 +1216,289 @@ fn test_failed_documents_are_not_polled() {
     waiting.sort_unstable();
     assert_eq!(waiting, vec![10, 11]);
 }
+
+// ─── Second review: names, renames, and replaced binaries ───────────
+
+/// The name a document without a filepath falls back to when its plain
+/// `<id>.md` name is unavailable, discovered on a scratch filesystem.
+async fn fallback_name_for(id: &str, plain_holder: Option<&str>) -> String {
+    let scratch = fs();
+    if let Some(holder) = plain_holder {
+        scratch
+            .reconcile_one(&doc_with(holder, &format!("/{id}.md"), "text", "x", "done"))
+            .unwrap();
+    }
+    scratch.reconcile_one(&pathless_doc(id, "x")).unwrap();
+    let ino = scratch.db().ino_by_remote_id(id).unwrap();
+    let path = scratch.resolve_filepath(ino).unwrap();
+    path.trim_start_matches('/').to_string()
+}
+
+// The fallback name is a hash of the ID, and a real file can carry exactly
+// that name. It has to be checked like the plain name is, or the pathless
+// document is mapped onto the real file and overwrites it.
+#[tokio::test]
+async fn test_pathless_doc_does_not_take_over_a_file_holding_its_fallback_name() {
+    let fallback = fallback_name_for("profile", None).await;
+    assert_ne!(fallback, "profile.md");
+
+    let fs = fs();
+    fs.reconcile_one(&doc_with(
+        "doc-real",
+        &format!("/{fallback}"),
+        "text",
+        "a real file",
+        "done",
+    ))
+    .unwrap();
+    let real_ino = fs.lookup(ROOT, &fallback).await.unwrap().unwrap().ino;
+
+    fs.reconcile_one(&pathless_doc("profile", "the pathless document"))
+        .unwrap();
+
+    assert_eq!(fs.db().get_remote_id(real_ino).as_deref(), Some("doc-real"));
+    assert_eq!(fs.db().read_all_content(real_ino), b"a real file");
+    let pathless_ino = fs
+        .db()
+        .ino_by_remote_id("profile")
+        .expect("pathless document still gets a file");
+    assert_ne!(pathless_ino, real_ino);
+    assert_eq!(
+        fs.db().read_all_content(pathless_ino),
+        b"the pathless document"
+    );
+    let names = fs.readdir(ROOT).await.unwrap().unwrap();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(!names.iter().any(|name| name == "profile.md"), "{names:?}");
+}
+
+// Same check when a stand-in is moved off its plain name to make room for
+// the document that really lives there: the name it moves to may be taken.
+#[tokio::test]
+async fn test_stand_in_moves_aside_to_a_free_name() {
+    let fallback = fallback_name_for("report", Some("holder")).await;
+
+    let fs = fs();
+    fs.reconcile_one(&pathless_doc("report", "pathless"))
+        .unwrap();
+    fs.reconcile_one(&doc_with(
+        "doc-hash",
+        &format!("/{fallback}"),
+        "text",
+        "holds the fallback name",
+        "done",
+    ))
+    .unwrap();
+    fs.reconcile_one(&doc_with("doc-a", "/report.md", "text", "explicit", "done"))
+        .unwrap();
+
+    let by_id = |id: &str| {
+        let ino = fs
+            .db()
+            .ino_by_remote_id(id)
+            .expect("document kept its file");
+        fs.db().read_all_content(ino)
+    };
+    assert_eq!(by_id("report"), b"pathless");
+    assert_eq!(by_id("doc-hash"), b"holds the fallback name");
+    assert_eq!(by_id("doc-a"), b"explicit");
+    assert_eq!(
+        read_file(&fs, "report.md").await.as_deref(),
+        Some(&b"explicit"[..])
+    );
+    assert_eq!(fs.readdir(ROOT).await.unwrap().unwrap().len(), 3);
+}
+
+// Saving a file and renaming it before the upload goes out used to leave
+// only the rename in the queue. The rename now keeps hold of the inode, so
+// the edit is still owed to the server and a pull cannot overwrite it.
+#[tokio::test]
+async fn test_rename_keeps_hold_of_an_unsent_edit() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/old.md", "text", "one", "done"))
+        .unwrap();
+    let attr = fs.lookup(ROOT, "old.md").await.unwrap().unwrap();
+    let handle = fs.open(attr.ino, libc::O_RDWR).await.unwrap();
+    handle.write(0, b"two").await.unwrap();
+    handle.flush().await.unwrap();
+
+    fs.rename(ROOT, "old.md", ROOT, "new.md").await.unwrap();
+
+    let job = fs
+        .db()
+        .push_queue_claim_next(i64::MAX)
+        .expect("the rename is queued");
+    assert_eq!(job.op, PushOp::Rename);
+    assert_eq!(job.rename_to.as_deref(), Some("/new.md"));
+    assert_eq!(
+        job.content_ino,
+        Some(attr.ino),
+        "the rename must carry the unsent edit"
+    );
+    assert!(fs.db().has_pending_push(attr.ino));
+
+    // The rename bumps the document's timestamp on the server. The copy it
+    // sends back still has the old content and must not replace the edit.
+    let mut echo = doc_with("doc-a", "/new.md", "text", "one", "done");
+    echo.updated_at = "2999-01-01T00:00:00.000Z".to_string();
+    assert_eq!(
+        fs.reconcile_one(&echo).unwrap(),
+        ReconcileOutcome::SkippedDirty
+    );
+    assert_eq!(fs.db().read_all_content(attr.ino), b"two");
+}
+
+// A file with nothing unsent renames exactly as before.
+#[tokio::test]
+async fn test_rename_of_a_clean_file_carries_no_content() {
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/old.md", "text", "one", "done"))
+        .unwrap();
+    fs.rename(ROOT, "old.md", ROOT, "new.md").await.unwrap();
+
+    let job = fs.db().push_queue_claim_next(i64::MAX).unwrap();
+    assert_eq!(job.op, PushOp::Rename);
+    assert_eq!(job.content_ino, None);
+}
+
+fn pdf_doc(url: &str, updated_at: &str) -> Document {
+    let mut doc = doc_with("doc-pdf", "/paper.pdf", "pdf", "extracted text", "done");
+    doc.url = Some(url.to_string());
+    doc.updated_at = updated_at.to_string();
+    doc
+}
+
+/// A mounted PDF whose bytes were downloaded from `url`.
+async fn mounted_pdf(fs: &SupermemoryFs, url: &str) -> u64 {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let first = pdf_doc(url, "2026-01-01T00:00:00.000Z");
+    assert_eq!(
+        fs.reconcile_one(&first).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+    let ino = fs.db().ino_by_remote_id("doc-pdf").unwrap();
+    assert!(fs.rehydrate_raw_bytes(ino, b"%PDF old", None).unwrap());
+    fs.record_raw_source(ino, url);
+    ino
+}
+
+// Another writer replaced the PDF. The server stores every upload under a
+// new key, so the download link points somewhere new and the bytes have to
+// be fetched again. They used to be fetched only when the file first
+// appeared.
+#[tokio::test]
+async fn test_replaced_binary_is_downloaded_again() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = fs();
+    let ino = mounted_pdf(&fs, "https://files.test/key-1.pdf?sig=aaa").await;
+
+    let replaced = pdf_doc(
+        "https://files.test/key-2.pdf?sig=bbb",
+        "2026-01-02T00:00:00.000Z",
+    );
+    assert_eq!(
+        fs.reconcile_one(&replaced).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+    assert!(fs.rehydrate_raw_bytes(ino, b"%PDF new", None).unwrap());
+    fs.record_raw_source(ino, replaced.url.as_deref().unwrap());
+    assert_eq!(fs.db().read_all_content(ino), b"%PDF new");
+
+    // Seen again with nothing replaced: no further download.
+    assert_ne!(
+        fs.reconcile_one(&replaced).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+}
+
+// The link is signed afresh on every listing. A new signature on the same
+// stored file is not a replacement.
+#[tokio::test]
+async fn test_resigned_link_to_the_same_file_is_not_a_replacement() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = fs();
+    mounted_pdf(&fs, "https://files.test/key-1.pdf?sig=aaa").await;
+
+    let resigned = pdf_doc(
+        "https://files.test/key-1.pdf?sig=zzz",
+        "2026-01-02T00:00:00.000Z",
+    );
+    assert_ne!(
+        fs.reconcile_one(&resigned).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+}
+
+// The status poller reads single documents, which carry no download link.
+// It can mirror the new timestamp before the pull loop sees the document,
+// and that must not hide the replacement from the pull.
+#[tokio::test]
+async fn test_replacement_is_noticed_after_the_poller_mirrored_the_timestamp() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = fs();
+    mounted_pdf(&fs, "https://files.test/key-1.pdf?sig=aaa").await;
+
+    let replaced = pdf_doc(
+        "https://files.test/key-2.pdf?sig=bbb",
+        "2026-01-02T00:00:00.000Z",
+    );
+    let mut as_polled = replaced.clone();
+    as_polled.url = None;
+    assert_ne!(
+        fs.reconcile_inflight_document(&as_polled).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+    assert_eq!(
+        fs.reconcile_one(&replaced).unwrap(),
+        ReconcileOutcome::NeedsRehydrate
+    );
+}
+
+// An edit that is still waiting to be uploaded wins over the replacement,
+// both when the download is being decided and when it lands.
+#[tokio::test]
+async fn test_replaced_binary_does_not_overwrite_an_unsent_edit() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = online_fs();
+    let ino = mounted_pdf(&fs, "https://files.test/key-1.pdf?sig=aaa").await;
+    let replaced = pdf_doc(
+        "https://files.test/key-2.pdf?sig=bbb",
+        "2026-01-02T00:00:00.000Z",
+    );
+
+    // The write lands while the download is in flight.
+    let dirty_before = fs.dirty_since_of(ino);
+    let handle = fs.open(ino, libc::O_RDWR).await.unwrap();
+    handle.write(0, b"%PDF mine").await.unwrap();
+    assert!(!fs
+        .rehydrate_raw_bytes(ino, b"%PDF theirs", dirty_before)
+        .unwrap());
+    assert_eq!(fs.db().read_all_content(ino), b"%PDF mine");
+
+    // Once it is queued, the pull does not ask for the download at all.
+    handle.flush().await.unwrap();
+    assert_eq!(
+        fs.reconcile_one(&replaced).unwrap(),
+        ReconcileOutcome::SkippedDirty
+    );
+}
+
+// A download that matches what the file already holds is accepted without
+// rewriting it, so the file's modification time does not move.
+#[tokio::test]
+async fn test_identical_download_leaves_the_file_untouched() {
+    let fs = fs();
+    let ino = mounted_pdf(&fs, "https://files.test/key-1.pdf?sig=aaa").await;
+    let before = fs.getattr(ino).await.unwrap().unwrap().mtime;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    assert!(fs.rehydrate_raw_bytes(ino, b"%PDF old", None).unwrap());
+    assert_eq!(fs.getattr(ino).await.unwrap().unwrap().mtime, before);
+}

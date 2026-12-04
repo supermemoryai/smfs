@@ -365,7 +365,11 @@ impl Db {
             .ok();
         let inflight_started = existing.and_then(|(inflight, _, _)| inflight);
 
-        if let (Some((_, true, rejected_at)), Some(ino)) = (existing, content_i64) {
+        // Only a content upload waits for a newer write. A rename may carry
+        // an inode too, for content still to be sent, and is always let in.
+        let is_upload = matches!(op, PushOp::Create | PushOp::Update | PushOp::UploadBinary);
+        if let (true, Some((_, true, rejected_at)), Some(ino)) = (is_upload, existing, content_i64)
+        {
             let written_since: bool = conn
                 .query_row(
                     "SELECT COALESCE(dirty_since, 0) > ?2 FROM fs_inode WHERE ino = ?1",

@@ -309,3 +309,84 @@ async def test_search_keeps_the_pre_v5_similarity_cutoff() -> None:
     v = _make_volume(client)
     await v.search("anything")
     assert client.search_memories.await_args.args[1]["threshold"] == 0.6
+
+
+# The path index only holds files this session has seen. With
+# `eager_load=False`, a file made earlier (or by another writer) is unknown
+# to it, so the first write goes out as a create and the server answers 409.
+def _listing(doc_id: str, filepath: str) -> dict[str, object]:
+    return {
+        "memories": [{"id": doc_id, "filepath": filepath, "status": "done"}],
+        "pagination": {"totalPages": 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_add_doc_overwrites_a_file_the_session_has_not_seen() -> None:
+    client = MagicMock()
+    client.documents_add = AsyncMock(side_effect=_http_error(409, "filepath_collision"))
+    client.documents_update = AsyncMock(return_value={"id": "doc-old", "status": "queued"})
+    client.documents_list = AsyncMock(return_value=_listing("doc-old", "/notes/a.md"))
+    v = _make_volume(client)
+
+    doc_id, _ = await v.add_doc("/notes/a.md", "new text")
+
+    assert doc_id == "doc-old"
+    assert client.documents_add.await_count == 1
+    client.documents_update.assert_awaited_once_with(
+        "test-ns", "doc-old", {"content": "new text", "filepath": "/notes/a.md"}
+    )
+    assert v.path_index.resolve("/notes/a.md") == "doc-old"
+    cached = v.cache.get("/notes/a.md")
+    assert cached is not None and cached.content == "new text"
+
+    # The path is known now, so the next write is a plain update.
+    await v.add_doc("/notes/a.md", "newer text")
+    assert client.documents_add.await_count == 1
+    assert client.documents_update.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_add_doc_still_fails_when_the_conflict_is_not_about_this_path() -> None:
+    # e.g. '/notes/a.md/b.md' against an existing file '/notes/a.md'
+    client = MagicMock()
+    client.documents_add = AsyncMock(side_effect=_http_error(409, "filepath_collision"))
+    client.documents_update = AsyncMock()
+    client.documents_list = AsyncMock(
+        return_value={"memories": [], "pagination": {"totalPages": 1}}
+    )
+    v = _make_volume(client)
+
+    with pytest.raises(OSError, match="409"):
+        await v.add_doc("/notes/a.md", "x")
+    client.documents_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_doc_does_not_look_anything_up_for_other_errors() -> None:
+    client = MagicMock()
+    client.documents_add = AsyncMock(side_effect=_http_error(400, "invalid filepath"))
+    client.documents_list = AsyncMock()
+    v = _make_volume(client)
+
+    with pytest.raises(OSError):
+        await v.add_doc("/notes/a.md", "x")
+    client.documents_list.assert_not_awaited()
+
+
+# The same thing through the shell, the way an agent hits it.
+@pytest.mark.asyncio
+async def test_shell_redirect_overwrites_a_file_the_session_has_not_seen() -> None:
+    from supermemory_bash._shell import Shell
+
+    client = MagicMock()
+    client.documents_add = AsyncMock(side_effect=_http_error(409, "filepath_collision"))
+    client.documents_update = AsyncMock(return_value={"id": "doc-old", "status": "queued"})
+    client.documents_list = AsyncMock(return_value=_listing("doc-old", "/a.md"))
+    v = _make_volume(client)
+
+    result = await Shell(v).exec("echo updated > /a.md")
+
+    assert result.exit_code == 0, result.stderr
+    client.documents_update.assert_awaited_once()
+    assert client.documents_update.await_args.args[1] == "doc-old"

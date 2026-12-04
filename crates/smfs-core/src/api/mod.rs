@@ -538,6 +538,12 @@ impl ApiClient {
         }
 
         let body = resp.text().await.unwrap_or_default();
+        // Same meaning as on the JSON routes: the namespace is busy (a merge
+        // is running) or the path is momentarily held by another document.
+        // Both clear on their own, so the push queue retries.
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(ApiError::Conflict(body));
+        }
         if status.is_server_error() {
             return Err(ApiError::Server {
                 status: status.as_u16(),

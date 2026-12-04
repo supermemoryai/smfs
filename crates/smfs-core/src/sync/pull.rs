@@ -164,6 +164,8 @@ async fn rehydrate_if_possible(fs: &Arc<SupermemoryFs>, doc: &Document) {
         tracing::warn!(doc_id = %doc.id, "rehydrate: stub inode not found");
         return;
     };
+    // A write that lands while the download is running must survive it.
+    let dirty_before = fs.dirty_since_of(ino);
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -204,9 +206,16 @@ async fn rehydrate_if_possible(fs: &Arc<SupermemoryFs>, doc: &Document) {
             return;
         }
     };
-    if let Err(e) = fs.rehydrate_raw_bytes(ino, &bytes) {
-        tracing::warn!(url, error = %e, "rehydrate: local write failed");
-        return;
+    match fs.rehydrate_raw_bytes(ino, &bytes, dirty_before) {
+        Ok(true) => {
+            fs.record_raw_source(ino, url);
+            tracing::info!(url, bytes = bytes.len(), "rehydrated raw file");
+        }
+        Ok(false) => {
+            tracing::info!(doc_id = %doc.id, "rehydrate: file was edited locally meanwhile; keeping the edit");
+        }
+        Err(e) => {
+            tracing::warn!(url, error = %e, "rehydrate: local write failed");
+        }
     }
-    tracing::info!(url, bytes = bytes.len(), "rehydrated raw file");
 }

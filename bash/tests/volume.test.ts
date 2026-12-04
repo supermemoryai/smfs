@@ -196,6 +196,67 @@ describe("SupermemoryVolume.addDoc / updateDoc", () => {
     await expect(volume.addDoc("/a.md", "x")).rejects.toThrow(/EIO/);
   });
 
+  // The path index only holds files this session has seen. Without eager
+  // loading, a file made earlier (or by another writer) is unknown to it, so
+  // the first write goes out as a create and the server answers 409.
+  describe("create that hits a file the session has not seen", () => {
+    const conflict = () => Object.assign(new Error("409 filepath_collision"), { statusCode: 409 });
+    const listing = (id: string, filepath: string) => ({
+      documents: [{ id, system: { status: "done", filepath } }],
+      pagination: { currentPage: 1, totalPages: 1, totalItems: 1 },
+    });
+
+    it("addDoc overwrites the existing document instead of failing", async () => {
+      const add = vi.fn().mockRejectedValue(conflict());
+      const update = vi.fn().mockResolvedValue({ id: "doc-old", status: "queued" });
+      const list = vi.fn().mockResolvedValue(listing("doc-old", "/notes/a.md"));
+      const client = { add, list, documents: { update } } as unknown as Supermemory;
+      const volume = new SupermemoryVolume(client, "test-ns");
+
+      const result = await volume.addDoc("/notes/a.md", "new text");
+
+      expect(result.id).toBe("doc-old");
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(
+        "test-ns",
+        "doc-old",
+        { content: "new text" },
+        { additionalBodyParameters: { filepath: "/notes/a.md" } },
+      );
+      expect(volume.pathIndex.resolve("/notes/a.md")).toBe("doc-old");
+      expect(volume.cache.get("/notes/a.md")?.content).toBe("new text");
+
+      // The path is known now, so the next write is a plain update.
+      await volume.addDoc("/notes/a.md", "newer text");
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledTimes(2);
+    });
+
+    it("addDoc still fails when the conflict is not about this exact path", async () => {
+      // e.g. '/notes/a.md/b.md' against an existing file '/notes/a.md'
+      const add = vi.fn().mockRejectedValue(conflict());
+      const update = vi.fn();
+      const list = vi.fn().mockResolvedValue(emptyListResp);
+      const client = { add, list, documents: { update } } as unknown as Supermemory;
+      const volume = new SupermemoryVolume(client, "test-ns");
+
+      await expect(volume.addDoc("/notes/a.md", "x")).rejects.toThrow(/EIO.*409/);
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it("addDoc does not look anything up for other errors", async () => {
+      const add = vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error("400 invalid filepath"), { statusCode: 400 }));
+      const list = vi.fn();
+      const client = { add, list, documents: { update: vi.fn() } } as unknown as Supermemory;
+      const volume = new SupermemoryVolume(client, "test-ns");
+
+      await expect(volume.addDoc("/notes/a.md", "x")).rejects.toThrow(/EIO/);
+      expect(list).not.toHaveBeenCalled();
+    });
+  });
+
   it("updateDoc on path not in index throws enoent", async () => {
     const { volume } = makeVolumeWithMocks();
     await expect(volume.updateDoc("/never.md", "x")).rejects.toThrow(/ENOENT/);

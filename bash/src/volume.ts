@@ -196,11 +196,37 @@ export class SupermemoryVolume {
     }
     assertWritable({ path, intent: "addDoc", pathIndex: this.pathIndex });
 
-    const existing = this.pathIndex.resolve(path);
-    let id: string;
-    let serverStatus: string;
+    let existing = this.pathIndex.resolve(path);
+    let created = false;
+    let id = "";
+    let serverStatus = "unknown";
 
     try {
+      if (!existing) {
+        const taskType = this.pendingTaskType(path);
+        try {
+          const resp = await this.client.add(
+            this.namespace,
+            {
+              content,
+              id: crypto.randomUUID(),
+              ...(taskType ? { taskType } : {}),
+            },
+            { additionalBodyParameters: { filepath: path } },
+          );
+          id = resp.id;
+          serverStatus = resp.status;
+          created = true;
+        } catch (err) {
+          // The path index only holds files this session has seen. A
+          // conflict on create means the server already has a document at
+          // this path (one made before the session, or by another writer),
+          // so this write is an overwrite of that document.
+          if ((err as { statusCode?: number }).statusCode !== 409) throw err;
+          existing = await this.lookupDocId(path);
+          if (!existing) throw err;
+        }
+      }
       if (existing) {
         const resp = await this.client.documents.update(
           this.namespace,
@@ -212,24 +238,11 @@ export class SupermemoryVolume {
         );
         id = resp.id ?? existing;
         serverStatus = resp.status ?? "unknown";
-      } else {
-        const taskType = this.pendingTaskType(path);
-        const resp = await this.client.add(
-          this.namespace,
-          {
-            content,
-            id: crypto.randomUUID(),
-            ...(taskType ? { taskType } : {}),
-          },
-          { additionalBodyParameters: { filepath: path } },
-        );
-        id = resp.id;
-        serverStatus = resp.status;
       }
     } catch (err) {
       throw eio(`addDoc(${path}): ${(err as Error).message}`);
     }
-    if (!existing) await this.applyPendingMemoryPaths();
+    if (created) await this.applyPendingMemoryPaths();
 
     const status = normalizeStatus(serverStatus);
     this.pathIndex.insert(path, id);
