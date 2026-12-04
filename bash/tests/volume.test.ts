@@ -8,23 +8,23 @@ import { formatProfile, SupermemoryVolume } from "../src/volume.js";
 const fakeClient = {} as unknown as Supermemory;
 
 describe("SupermemoryVolume constructor", () => {
-  it("constructs with (client, containerTag) using default options", () => {
-    const v = new SupermemoryVolume(fakeClient, "test-tag");
+  it("constructs with (client, namespace) using default options", () => {
+    const v = new SupermemoryVolume(fakeClient, "test-ns");
     expect(v).toBeInstanceOf(SupermemoryVolume);
   });
 
-  it("stores containerTag and exposes it as a readable property", () => {
-    const v = new SupermemoryVolume(fakeClient, "my-container");
-    expect(v.containerTag).toBe("my-container");
+  it("stores the namespace and exposes it as a readable property", () => {
+    const v = new SupermemoryVolume(fakeClient, "my-namespace");
+    expect(v.namespace).toBe("my-namespace");
   });
 
   it("stores the SDK client reference", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag");
+    const v = new SupermemoryVolume(fakeClient, "ns");
     expect(v.client).toBe(fakeClient);
   });
 
   it("creates a default PathIndex when options.pathIndex is omitted", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag");
+    const v = new SupermemoryVolume(fakeClient, "ns");
     expect(v.pathIndex).toBeInstanceOf(PathIndex);
     expect(v.pathIndex.size()).toBe(0);
   });
@@ -32,13 +32,13 @@ describe("SupermemoryVolume constructor", () => {
   it("uses the provided pathIndex when options.pathIndex is passed", () => {
     const customIndex = new PathIndex();
     customIndex.insert("/seeded.md", "doc-seed");
-    const v = new SupermemoryVolume(fakeClient, "tag", { pathIndex: customIndex });
+    const v = new SupermemoryVolume(fakeClient, "ns", { pathIndex: customIndex });
     expect(v.pathIndex).toBe(customIndex);
     expect(v.pathIndex.resolve("/seeded.md")).toBe("doc-seed");
   });
 
   it("creates a default SessionCache when options.cache is omitted", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag");
+    const v = new SupermemoryVolume(fakeClient, "ns");
     expect(v.cache).toBeInstanceOf(SessionCache);
     expect(v.cache.size()).toBe(0);
   });
@@ -46,13 +46,13 @@ describe("SupermemoryVolume constructor", () => {
   it("uses the provided cache when options.cache is passed", () => {
     const customCache = new SessionCache();
     customCache.set("/seeded.md", "x", "done");
-    const v = new SupermemoryVolume(fakeClient, "tag", { cache: customCache });
+    const v = new SupermemoryVolume(fakeClient, "ns", { cache: customCache });
     expect(v.cache).toBe(customCache);
     expect(v.cache.size()).toBe(1);
   });
 
   it("propagates cacheOptions to the default SessionCache", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag", {
+    const v = new SupermemoryVolume(fakeClient, "ns", {
       cacheOptions: { maxBytes: 256, ttlMs: 1 },
     });
     // Confirm by overflowing the small byte cap
@@ -71,7 +71,7 @@ describe("SupermemoryVolume constructor", () => {
       patch: vi.fn(),
     } as unknown as Supermemory;
 
-    new SupermemoryVolume(trackedClient, "tag");
+    new SupermemoryVolume(trackedClient, "ns");
 
     const called = [
       (trackedClient.add as ReturnType<typeof vi.fn>).mock.calls.length,
@@ -103,17 +103,17 @@ function makeVolumeWithMocks(
     list,
     documents: { update },
   } as unknown as Supermemory;
-  const volume = new SupermemoryVolume(client, "test-tag");
+  const volume = new SupermemoryVolume(client, "test-ns");
   return { volume, add, update, list };
 }
 
 describe("SupermemoryVolume.addDoc / updateDoc", () => {
-  it("addDoc with new path calls client.documents.add with { content, containerTag, filepath }", async () => {
+  it("addDoc with new path calls client.add with the namespace, { content, id } and the filepath", async () => {
     const { volume, add } = makeVolumeWithMocks();
     await volume.addDoc("/notes/a.md", "hello");
     expect(add).toHaveBeenCalledTimes(1);
     expect(add).toHaveBeenCalledWith(
-      "test-tag",
+      "test-ns",
       { content: "hello", id: expect.any(String) },
       {
         additionalBodyParameters: { filepath: "/notes/a.md" },
@@ -148,7 +148,7 @@ describe("SupermemoryVolume.addDoc / updateDoc", () => {
     expect(add).not.toHaveBeenCalled();
     expect(update).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith(
-      "test-tag",
+      "test-ns",
       "doc-existing",
       { content: "updated content" },
       {
@@ -192,7 +192,7 @@ describe("SupermemoryVolume.addDoc / updateDoc", () => {
   it("addDoc throws eio when SDK call fails", async () => {
     const add = vi.fn().mockRejectedValue(new Error("network down"));
     const client = { add, documents: { update: vi.fn() } } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await expect(volume.addDoc("/a.md", "x")).rejects.toThrow(/EIO/);
   });
 
@@ -209,7 +209,7 @@ describe("SupermemoryVolume.addDoc / updateDoc", () => {
     volume.pathIndex.insert("/known.md", "doc-known");
     const result = await volume.updateDoc("/known.md", "new content");
     expect(update).toHaveBeenCalledWith(
-      "test-tag",
+      "test-ns",
       "doc-known",
       expect.any(Object),
       expect.any(Object),
@@ -250,7 +250,7 @@ function makeVolumeWithGetMock(
     list,
     documents: { update: vi.fn(), get: vi.fn() },
   } as unknown as Supermemory;
-  const volume = new SupermemoryVolume(client, "test-tag");
+  const volume = new SupermemoryVolume(client, "test-ns");
   return { volume, list };
 }
 
@@ -280,12 +280,12 @@ describe("SupermemoryVolume.getDoc", () => {
     const result = await volume.getDoc("/a.md");
     expect(list).toHaveBeenCalledTimes(1);
     expect(list).toHaveBeenCalledWith(
-      "test-tag",
+      "test-ns",
       "documents",
       {
         limit: 1,
         page: 1,
-        include: { content: true },
+        include: { content: true, memoryCount: false },
       },
       { additionalBodyParameters: { filepath: "/a.md" } },
     );
@@ -389,7 +389,7 @@ describe("SupermemoryVolume.getDoc", () => {
       list,
       documents: { update: vi.fn(), get: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await expect(volume.getDoc("/a.md")).rejects.toMatchObject({ code: "EIO" });
     await expect(volume.getDoc("/a.md")).rejects.toBeInstanceOf(FsError);
   });
@@ -419,7 +419,7 @@ function makeVolumeWithDeleteMock(opts: { rejectStatus?: number } = {}) {
     list,
     documents: { update: vi.fn(), get: vi.fn(), delete: del },
   } as unknown as Supermemory;
-  const volume = new SupermemoryVolume(client, "tag");
+  const volume = new SupermemoryVolume(client, "ns");
   return { volume, del };
 }
 
@@ -435,7 +435,7 @@ describe("SupermemoryVolume.removeDoc", () => {
     volume.pathIndex.insert("/a.md", "doc-a");
     volume.cache.set("/a.md", "cached", "done");
     await volume.removeDoc("/a.md");
-    expect(del).toHaveBeenCalledWith("tag", { ids: ["doc-a"] });
+    expect(del).toHaveBeenCalledWith("ns", { ids: ["doc-a"] });
     expect(volume.pathIndex.resolve("/a.md")).toBeNull();
     expect(volume.cache.get("/a.md")).toBeNull();
   });
@@ -491,12 +491,12 @@ function makeVolumeForBulk(
     list,
     documents: { update: vi.fn(), get: vi.fn(), delete: deleteBulk },
   } as unknown as Supermemory;
-  const volume = new SupermemoryVolume(client, "tag");
+  const volume = new SupermemoryVolume(client, "ns");
   return { volume, list, deleteBulk };
 }
 
 describe("SupermemoryVolume.removeByPrefix", () => {
-  it("calls deleteBulk once with {containerTags, filepath} and evicts matching paths", async () => {
+  it("deletes the matching documents by ID in one call and evicts their paths", async () => {
     const { volume, deleteBulk } = makeVolumeForBulk(
       [
         {
@@ -514,7 +514,7 @@ describe("SupermemoryVolume.removeByPrefix", () => {
     volume.pathIndex.insert("/other.md", "id3");
     const result = await volume.removeByPrefix("/notes/");
     expect(deleteBulk).toHaveBeenCalledTimes(1);
-    expect(deleteBulk).toHaveBeenCalledWith("tag", { ids: ["id1", "id2"] });
+    expect(deleteBulk).toHaveBeenCalledWith("ns", { ids: ["id1", "id2"] });
     expect(result.deleted).toBe(2);
     expect(volume.pathIndex.resolve("/notes/a.md")).toBeNull();
     expect(volume.pathIndex.resolve("/notes/b.md")).toBeNull();
@@ -533,7 +533,7 @@ describe("SupermemoryVolume.removeByPrefix", () => {
     );
     await volume.removeByPrefix("");
     expect(list).toHaveBeenCalled();
-    expect(deleteBulk).toHaveBeenCalledWith("tag", { ids: ["id1"] });
+    expect(deleteBulk).toHaveBeenCalledWith("ns", { ids: ["id1"] });
   });
 });
 
@@ -552,7 +552,7 @@ describe("SupermemoryVolume.moveDoc", () => {
 
   it("throws ENOENT when source path is not in pathIndex", async () => {
     const { client } = makeMoveClient();
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await expect(volume.moveDoc("/missing.md", "/dst.md")).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -560,7 +560,7 @@ describe("SupermemoryVolume.moveDoc", () => {
 
   it("throws EEXIST when destination is already in pathIndex", async () => {
     const { client } = makeMoveClient();
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     volume.pathIndex.insert("/src.md", "doc-src");
     volume.pathIndex.insert("/dst.md", "doc-dst");
     await expect(volume.moveDoc("/src.md", "/dst.md")).rejects.toMatchObject({
@@ -570,12 +570,12 @@ describe("SupermemoryVolume.moveDoc", () => {
 
   it("on success: PATCH with filepath only (no content), docId stable, cache moves", async () => {
     const { client, update } = makeMoveClient();
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     volume.pathIndex.insert("/old.md", "doc-x");
     volume.cache.set("/old.md", "body", "done");
     await volume.moveDoc("/old.md", "/new.md");
     expect(update).toHaveBeenCalledTimes(1);
-    expect(update.mock.calls[0]?.[0]).toBe("tag");
+    expect(update.mock.calls[0]?.[0]).toBe("ns");
     expect(update.mock.calls[0]?.[1]).toBe("doc-x");
     const body = update.mock.calls[0]?.[2] as Record<string, unknown>;
     expect(update.mock.calls[0]?.[3]).toEqual({
@@ -629,7 +629,7 @@ describe("SupermemoryVolume.listByPrefix / listAllPaths / statDoc", () => {
         pagination: { currentPage: 1, totalPages: 1, totalItems: 5 },
       },
     ]);
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     const result = await volume.listByPrefix("/notes/", { limit: 2 });
     expect(result.length).toBe(2);
     expect(result.map((s) => s.filepath)).toEqual(["/notes/a.md", "/notes/c.md"]);
@@ -650,7 +650,7 @@ describe("SupermemoryVolume.listByPrefix / listAllPaths / statDoc", () => {
       });
     }
     const { client } = makeListClient(pages);
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await expect(volume.listAllPaths()).rejects.toMatchObject({ code: "EIO" });
   });
 
@@ -664,7 +664,7 @@ describe("SupermemoryVolume.listByPrefix / listAllPaths / statDoc", () => {
         pagination: { currentPage: 1, totalPages: 1, totalItems: 2 },
       },
     ]);
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     expect(volume.cachedAllPaths()).toEqual([]);
     await volume.listAllPaths();
     expect(volume.cachedAllPaths()).toEqual(["/a.md", "/b.md"]);
@@ -672,7 +672,7 @@ describe("SupermemoryVolume.listByPrefix / listAllPaths / statDoc", () => {
 
   it("statDoc returns isDirectory:true for synthetic dirs and null for unknown paths", async () => {
     const { client } = makeListClient([]);
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     volume.markSyntheticDir("/empty");
     const dir = await volume.statDoc("/empty");
     expect(dir?.isDirectory).toBe(true);
@@ -683,7 +683,7 @@ describe("SupermemoryVolume.listByPrefix / listAllPaths / statDoc", () => {
 });
 
 describe("SupermemoryVolume.search (hybrid mode)", () => {
-  it("maps /v4/search hybrid response to SearchResult with memory + chunk + filepath", async () => {
+  it("maps a hybrid search response to SearchResult with memory + chunk + filepath", async () => {
     const memories = vi.fn().mockResolvedValue({
       results: [
         {
@@ -710,16 +710,17 @@ describe("SupermemoryVolume.search (hybrid mode)", () => {
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
       search: memories,
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     // PathIndex reverse-lookup to fill filepath when wire returns null.
     volume.pathIndex.insert("/b.md", "doc-2");
 
     const all = await volume.search({ q: "anything" });
     expect(memories).toHaveBeenCalledTimes(1);
-    expect(memories.mock.calls[0]?.[0]).toBe("tag");
+    expect(memories.mock.calls[0]?.[0]).toBe("ns");
     expect(memories.mock.calls[0]?.[1]).toMatchObject({
       query: "anything",
       searchMode: "hybrid",
+      threshold: 0.6,
       include: { documents: true },
     });
     expect(all.results.length).toBe(2);
@@ -761,7 +762,7 @@ describe("SupermemoryVolume.search (hybrid mode)", () => {
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
       search: memories,
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
 
     const prefixed = await volume.search({ q: "x", filepath: "/notes/" });
     expect(prefixed.results.length).toBe(1);
@@ -770,6 +771,114 @@ describe("SupermemoryVolume.search (hybrid mode)", () => {
     const exact = await volume.search({ q: "x", filepath: "/other/b.md" });
     expect(exact.results.length).toBe(1);
     expect(exact.results[0]?.filepath).toBe("/other/b.md");
+  });
+});
+
+describe("SupermemoryVolume.removeByPrefix — partial failures", () => {
+  it("narrows the listing to the prefix instead of walking the whole namespace", async () => {
+    const { volume, list } = makeVolumeForBulk(
+      [
+        {
+          documents: [{ id: "id1", filepath: "/notes/a.md" }],
+          pagination: { currentPage: 1, totalPages: 1, totalItems: 1 },
+        },
+      ],
+      { count: 1, errors: [] },
+    );
+    await volume.removeByPrefix("/notes");
+    expect(list).toHaveBeenCalledWith("ns", "documents", expect.anything(), {
+      additionalBodyParameters: { filepath: "/notes/" },
+    });
+  });
+
+  it("keeps a document whose delete failed, even when its ID contains a colon", async () => {
+    const { volume } = makeVolumeForBulk(
+      [
+        {
+          documents: [
+            { id: "ticket:17", filepath: "/notes/kept.md" },
+            { id: "ticket:18", filepath: "/notes/gone.md" },
+          ],
+          pagination: { currentPage: 1, totalPages: 1, totalItems: 2 },
+        },
+      ],
+      { count: 1, errors: [{ id: "ticket:17", error: "Document is locked" }] },
+    );
+    volume.pathIndex.insert("/notes/kept.md", "ticket:17");
+    volume.pathIndex.insert("/notes/gone.md", "ticket:18");
+    volume.cache.set("/notes/kept.md", "still here", "done");
+
+    const result = await volume.removeByPrefix("/notes/");
+
+    expect(result.deleted).toBe(1);
+    expect(result.errors).toHaveLength(1);
+    expect(volume.pathIndex.resolve("/notes/kept.md")).toBe("ticket:17");
+    expect(volume.cache.get("/notes/kept.md")?.content).toBe("still here");
+    expect(volume.pathIndex.resolve("/notes/gone.md")).toBeNull();
+  });
+});
+
+describe("SupermemoryVolume.configureMemoryPaths — namespace not created yet", () => {
+  function makeFreshNamespaceClient() {
+    const notFound = Object.assign(new Error("Namespace not found"), { statusCode: 404 });
+    const update = vi.fn().mockRejectedValueOnce(notFound).mockResolvedValue({});
+    const add = vi.fn().mockResolvedValue({ id: "doc-1", status: "queued" });
+    const client = {
+      add,
+      list: vi.fn(),
+      documents: { update: vi.fn(), delete: vi.fn() },
+      namespaces: { update },
+    } as unknown as Supermemory;
+    return { volume: new SupermemoryVolume(client, "fresh"), update, add };
+  }
+
+  it("does not fail, and stores the paths after the first file is written", async () => {
+    const { volume, update, add } = makeFreshNamespaceClient();
+    await volume.configureMemoryPaths(["/notes/"]);
+    expect(update).toHaveBeenCalledTimes(1);
+
+    await volume.addDoc("/notes/a.md", "hello");
+    expect(add).toHaveBeenCalledWith(
+      "fresh",
+      { content: "hello", id: expect.any(String), taskType: "memory" },
+      { additionalBodyParameters: { filepath: "/notes/a.md" } },
+    );
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith(
+      "fresh",
+      {},
+      { additionalBodyParameters: { memoryFilesystemPaths: ["/notes/"] } },
+    );
+
+    // Stored now: later files leave classification to the server again.
+    await volume.addDoc("/notes/b.md", "world");
+    expect(add).toHaveBeenLastCalledWith(
+      "fresh",
+      { content: "world", id: expect.any(String) },
+      { additionalBodyParameters: { filepath: "/notes/b.md" } },
+    );
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it("marks files outside the paths as storage-only while the paths are pending", async () => {
+    const { volume, add } = makeFreshNamespaceClient();
+    await volume.configureMemoryPaths(["/notes/", "/journal.md"]);
+    await volume.addDoc("/other/c.md", "plain");
+    expect(add).toHaveBeenCalledWith(
+      "fresh",
+      { content: "plain", id: expect.any(String), taskType: "superrag" },
+      { additionalBodyParameters: { filepath: "/other/c.md" } },
+    );
+  });
+
+  it("still reports other failures", async () => {
+    const client = {
+      namespaces: {
+        update: vi.fn().mockRejectedValue(Object.assign(new Error("boom"), { statusCode: 500 })),
+      },
+    } as unknown as Supermemory;
+    const volume = new SupermemoryVolume(client, "ns");
+    await expect(volume.configureMemoryPaths(["/notes/"])).rejects.toThrow(/configureMemoryPaths/);
   });
 });
 
@@ -782,7 +891,7 @@ describe("SupermemoryVolume.configureMemoryPaths", () => {
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
       namespaces: { update: patch },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "my-tag");
+    const volume = new SupermemoryVolume(client, "my-ns");
     await volume.configureMemoryPaths(["/notes/", "/journal/"]);
     await volume.configureMemoryPaths(["/notes/", "/journal/"]);
     expect(patch).toHaveBeenCalledTimes(1);
@@ -808,16 +917,16 @@ describe("SupermemoryVolume — wire fallback on PathIndex miss (B2.13)", () => 
       list,
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     const result = await volume.getDoc("/cold.md");
     expect(list).toHaveBeenCalledTimes(1);
     expect(list).toHaveBeenCalledWith(
-      "tag",
+      "ns",
       "documents",
       {
         page: 1,
         limit: 1,
-        include: { content: true },
+        include: { content: true, memoryCount: false },
       },
       { additionalBodyParameters: { filepath: "/cold.md" } },
     );
@@ -833,7 +942,7 @@ describe("SupermemoryVolume — wire fallback on PathIndex miss (B2.13)", () => 
       list,
       documents: { update: vi.fn(), get, delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     const result = await volume.getDoc("/never.md");
     expect(result).toBeNull();
     expect(get).not.toHaveBeenCalled();
@@ -851,7 +960,7 @@ describe("SupermemoryVolume — wire fallback on PathIndex miss (B2.13)", () => 
       list,
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await volume.listByPrefix("/notes/");
     expect(list.mock.calls[0]?.[3]).toEqual({ additionalBodyParameters: { filepath: "/notes/" } });
   });
@@ -863,7 +972,7 @@ describe("SupermemoryVolume — wire fallback on PathIndex miss (B2.13)", () => 
       list,
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     await volume.listByPrefix("");
     const body = (list.mock.calls[0]?.[3] as { additionalBodyParameters: Record<string, unknown> })
       .additionalBodyParameters;
@@ -924,7 +1033,7 @@ describe("formatProfile", () => {
 });
 
 describe("SupermemoryVolume.fetchProfile", () => {
-  it("calls client.profile with containerTag and caches the rendered body", async () => {
+  it("calls client.profile with the namespace and caches the rendered body", async () => {
     const profile = vi.fn().mockResolvedValue({
       profile: {
         static: [{ id: "profile-0", memory: "s" }],
@@ -932,11 +1041,11 @@ describe("SupermemoryVolume.fetchProfile", () => {
       },
     });
     const client = { profile } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag-x");
+    const volume = new SupermemoryVolume(client, "ns-x");
 
     const body = await volume.fetchProfile();
     expect(profile).toHaveBeenCalledTimes(1);
-    expect(profile).toHaveBeenCalledWith("tag-x");
+    expect(profile).toHaveBeenCalledWith("ns-x");
     expect(body).toContain("- s");
     expect(body).toContain("- d");
 
@@ -950,7 +1059,7 @@ describe("SupermemoryVolume.fetchProfile", () => {
       .fn()
       .mockResolvedValue({ profile: { static: [{ id: "profile-0", memory: "s" }], dynamic: [] } });
     const client = { profile } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag-x");
+    const volume = new SupermemoryVolume(client, "ns-x");
 
     const a = await volume.fetchProfile();
     const b = await volume.fetchProfile();
@@ -961,7 +1070,7 @@ describe("SupermemoryVolume.fetchProfile", () => {
   it("wraps SDK errors in FsError(EIO)", async () => {
     const profile = vi.fn().mockRejectedValue(new Error("upstream down"));
     const client = { profile } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag-x");
+    const volume = new SupermemoryVolume(client, "ns-x");
 
     await expect(volume.fetchProfile()).rejects.toThrowError(FsError);
     await expect(volume.fetchProfile()).rejects.toThrow(/EIO.*upstream down/);
@@ -970,12 +1079,12 @@ describe("SupermemoryVolume.fetchProfile", () => {
 
 describe("SupermemoryVolume.isReservedPath", () => {
   it("returns true for /profile.md", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag");
+    const v = new SupermemoryVolume(fakeClient, "ns");
     expect(v.isReservedPath("/profile.md")).toBe(true);
   });
 
   it("returns false for any other path", () => {
-    const v = new SupermemoryVolume(fakeClient, "tag");
+    const v = new SupermemoryVolume(fakeClient, "ns");
     expect(v.isReservedPath("/")).toBe(false);
     expect(v.isReservedPath("/profile")).toBe(false);
     expect(v.isReservedPath("/profile.md/")).toBe(false);
@@ -991,7 +1100,7 @@ describe("SupermemoryVolume.addDoc validation pipeline", () => {
       list: vi.fn().mockResolvedValue(emptyListResp),
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     return { volume, add };
   }
 
@@ -1037,7 +1146,7 @@ describe("SupermemoryVolume.moveDoc validation on dest", () => {
       list,
       documents: { update, get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     volume.pathIndex.insert("/parent.md", "doc-parent");
     volume.pathIndex.insert("/somewhere.md", "doc-other");
     await expect(volume.moveDoc("/somewhere.md", "/parent.md/inner.md")).rejects.toThrow(/ENOTDIR/);
@@ -1052,9 +1161,44 @@ describe("SupermemoryVolume.moveDoc validation on dest", () => {
       list,
       documents: { update, get: vi.fn(), delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     volume.pathIndex.insert("/foo.md", "doc-foo");
     await expect(volume.moveDoc("/foo.md", "/profile.md")).rejects.toThrow(/EPERM/);
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+// v5 returns `content: null` for a document that has not finished its first
+// processing pass. It must read as an empty file, and must be asked for again.
+describe("SupermemoryVolume — document still being processed", () => {
+  function makeQueuedThenDone() {
+    const doc = (content: string | null, status: string) => ({
+      documents: [
+        { id: "doc-q", content, system: { filepath: "/q.md", status, updatedAt: "2026-01-01" } },
+      ],
+      pagination: { currentPage: 1, totalPages: 1, totalItems: 1 },
+    });
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(doc(null, "queued"))
+      .mockResolvedValue(doc("ready now", "done"));
+    const client = { list } as unknown as Supermemory;
+    return { volume: new SupermemoryVolume(client, "ns"), list };
+  }
+
+  it("getDoc returns an empty file and does not cache it", async () => {
+    const { volume, list } = makeQueuedThenDone();
+    const first = await volume.getDoc("/q.md");
+    expect(first).toMatchObject({ id: "doc-q", content: "", status: "processing" });
+    const second = await volume.getDoc("/q.md");
+    expect(second).toMatchObject({ content: "ready now", status: "done" });
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("statDoc reports size 0 and does not cache it", async () => {
+    const { volume, list } = makeQueuedThenDone();
+    expect((await volume.statDoc("/q.md"))?.size).toBe(0);
+    expect((await volume.statDoc("/q.md"))?.size).toBe("ready now".length);
+    expect(list).toHaveBeenCalledTimes(2);
   });
 });

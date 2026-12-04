@@ -58,7 +58,11 @@ class SupermemoryClient:
 
     async def documents_list(self, namespace: str, params: dict[str, Any]) -> dict[str, Any]:
         query = {key: params[key] for key in ("page", "limit", "sort", "order") if key in params}
-        body: dict[str, Any] = {"include": {"content": params.get("includeContent", False)}}
+        # Memory counts are never shown; leaving the default on makes the server
+        # run a count query for every page.
+        body: dict[str, Any] = {
+            "include": {"content": params.get("includeContent", False), "memoryCount": False}
+        }
         if "filepath" in params:
             body["filepath"] = params["filepath"]
         result = await self._request(
@@ -87,7 +91,9 @@ class SupermemoryClient:
         return result
 
     async def documents_delete(self, namespace: str, doc_id: str) -> dict[str, Any]:
-        result = await self.documents_delete_bulk(namespace, {"ids": [doc_id]})
+        result: dict[str, Any] = await self._request(
+            "DELETE", self._path(namespace, "/document"), json={"ids": [doc_id]}
+        )
         errors = [error for error in result["errors"] if error["error"] != "Document not found"]
         if errors:
             request = httpx.Request("DELETE", self._base_url + self._path(namespace, "/document"))
@@ -95,11 +101,17 @@ class SupermemoryClient:
             raise httpx.HTTPStatusError(
                 f"Document deletion failed: {errors}", request=request, response=response
             )
-        return result
+        return {"deletedCount": result["count"], "errors": []}
 
     async def documents_delete_bulk(
         self, namespace: str, params: dict[str, Any]
     ) -> dict[str, Any]:
+        """Delete by explicit IDs or by filepath (folder prefix or exact file).
+
+        The server takes at most 100 IDs per request and never rolls back, so a
+        failed batch is reported per ID alongside what the other batches did
+        delete instead of discarding their result.
+        """
         ids = params.get("ids")
         if ids is None:
             filepath = params.get("filepath")
@@ -121,9 +133,14 @@ class SupermemoryClient:
         count = 0
         errors: list[dict[str, Any]] = []
         for offset in range(0, len(ids), 100):
-            result = await self._request(
-                "DELETE", self._path(namespace, "/document"), json={"ids": ids[offset:offset + 100]}
-            )
+            batch = ids[offset:offset + 100]
+            try:
+                result = await self._request(
+                    "DELETE", self._path(namespace, "/document"), json={"ids": batch}
+                )
+            except Exception as err:
+                errors.extend({"id": doc_id, "error": str(err)} for doc_id in batch)
+                continue
             count += result["count"]
             errors.extend(
                 error for error in result["errors"] if error["error"] != "Document not found"

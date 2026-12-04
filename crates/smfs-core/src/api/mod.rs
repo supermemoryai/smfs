@@ -1,7 +1,7 @@
 //! Supermemory HTTP API client.
 //!
 //! Typed wrapper over the Supermemory REST endpoints. One client per mount,
-//! one mount per container tag. Retries network errors and 5xx with
+//! one mount per namespace. Retries network errors and 5xx with
 //! exponential backoff; surfaces 4xx as typed errors without retrying.
 
 pub mod dto;
@@ -14,6 +14,11 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+/// Minimum similarity for `smfs grep` results. This is the cutoff the v4
+/// search route applied by default; v5 defaults to 0.3, which would return
+/// noticeably weaker matches for the same query than before the migration.
+const SEARCH_THRESHOLD: f64 = 0.6;
+
 const MAX_RETRIES: u32 = 5;
 const INITIAL_BACKOFF_MS: u64 = 100;
 
@@ -21,11 +26,15 @@ pub struct ApiClient {
     http: Client,
     base_url: String,
     api_key: String,
-    container_tag: String,
+    namespace: String,
     document_ids: parking_lot::RwLock<std::collections::HashMap<String, String>>,
     cached_ids: parking_lot::RwLock<Result<Vec<String>, String>>,
     document_ids_ready: tokio::sync::OnceCell<()>,
-    /// User ID owning the API key (from `GET /v3/session`). Stamped into
+    /// Memory paths the namespace could not take yet because it does not
+    /// exist until its first document is written. See `update_memory_paths`.
+    pending_memory_paths: parking_lot::Mutex<Option<Vec<String>>>,
+    memory_paths_sending: std::sync::atomic::AtomicBool,
+    /// User ID owning the API key (from `GET /session`). Stamped into
     /// `metadata.lastEditedBy` on every mount-originated write. `None` if
     /// session lookup failed at mount startup — writes still go through
     /// with just `metadata.source`.
@@ -37,7 +46,7 @@ pub struct ApiClient {
 }
 
 /// Result of `ApiClient::validate_key`. Carries everything we extract from
-/// `/v3/session` that the mount code cares about.
+/// `/session` that the mount code cares about.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub org_id: Option<String>,
@@ -52,13 +61,13 @@ impl std::fmt::Debug for ApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiClient")
             .field("base_url", &self.base_url)
-            .field("container_tag", &self.container_tag)
+            .field("namespace", &self.namespace)
             .finish_non_exhaustive()
     }
 }
 
 impl ApiClient {
-    pub fn new(base_url: &str, api_key: &str, container_tag: &str) -> Self {
+    pub fn new(base_url: &str, api_key: &str, namespace: &str) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -68,16 +77,18 @@ impl ApiClient {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
-            container_tag: container_tag.to_string(),
+            namespace: namespace.to_string(),
             document_ids: parking_lot::RwLock::new(std::collections::HashMap::new()),
             cached_ids: parking_lot::RwLock::new(Ok(Vec::new())),
             document_ids_ready: tokio::sync::OnceCell::new(),
+            pending_memory_paths: parking_lot::Mutex::new(None),
+            memory_paths_sending: std::sync::atomic::AtomicBool::new(false),
             user_id: None,
             write_calls: AtomicU32::new(0),
         }
     }
 
-    /// Attach the user ID extracted from `/v3/session`. The mount CLI
+    /// Attach the user ID extracted from `/session`. The mount CLI
     /// fetches this at startup; tests may leave it unset to verify the
     /// graceful degradation path.
     pub fn with_user_id(mut self, user_id: String) -> Self {
@@ -85,8 +96,8 @@ impl ApiClient {
         self
     }
 
-    pub fn container_tag(&self) -> &str {
-        &self.container_tag
+    pub fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     /// Number of write-side HTTP calls (POST/PATCH/DELETE) made by this
@@ -96,7 +107,7 @@ impl ApiClient {
         self.write_calls.load(Ordering::Relaxed)
     }
 
-    /// Validate an API key by hitting GET /v3/session.
+    /// Validate an API key by hitting GET /session.
     /// This is a standalone function (no ApiClient instance needed).
     pub async fn validate_key(base_url: &str, api_key: &str) -> Result<SessionInfo, ApiError> {
         let http = Client::builder()
@@ -104,7 +115,7 @@ impl ApiClient {
             .build()
             .map_err(ApiError::Network)?;
 
-        let url = format!("{}/v3/session", base_url.trim_end_matches('/'));
+        let url = format!("{}/session", base_url.trim_end_matches('/'));
         let resp = http
             .get(&url)
             .header("Authorization", format!("Bearer {}", api_key))
@@ -170,7 +181,6 @@ impl ApiClient {
 
         loop {
             let body = ListDocumentsReq {
-                container_tags: vec![self.container_tag.clone()],
                 filepath: filepath.map(String::from),
                 limit: 100,
                 page,
@@ -197,16 +207,6 @@ impl ApiClient {
         body: &ListDocumentsReq,
     ) -> Result<ListDocumentsResp, ApiError> {
         self.prepare_document_ids().await?;
-        if body
-            .container_tags
-            .iter()
-            .any(|tag| tag != &self.container_tag)
-        {
-            return Err(ApiError::Rejected {
-                status: 400,
-                body: "A list request must use the mount namespace".to_string(),
-            });
-        }
         let mut response = self.read_document_page(body).await?;
         for doc in &mut response.memories {
             doc.id = self.cached_document_id(&doc.id);
@@ -229,8 +229,14 @@ impl ApiClient {
                     .post(self.url(&self.namespace_path("/list/documents"))),
             )
             .query(&query);
-        let mut payload =
-            serde_json::json!({ "include": { "content": body.include_content.unwrap_or(false) } });
+        // The mount never shows memory counts; leaving the default on makes
+        // the server run a count query for every page.
+        let mut payload = serde_json::json!({
+            "include": {
+                "content": body.include_content.unwrap_or(false),
+                "memoryCount": false,
+            }
+        });
         if let Some(filepath) = &body.filepath {
             payload["filepath"] = filepath.clone().into();
         }
@@ -263,7 +269,6 @@ impl ApiClient {
                 loop {
                     let response = self
                         .read_document_page(&ListDocumentsReq {
-                            container_tags: vec![self.container_tag.clone()],
                             filepath: None,
                             page,
                             limit: 100,
@@ -284,10 +289,9 @@ impl ApiClient {
                     .filter(|id| !current_ids.contains(id))
                     .collect();
                 for batch in ids.chunks(8) {
-                    let results = futures::future::join_all(
-                        batch.iter().map(|id| self.get_document_state(id)),
-                    )
-                    .await;
+                    let results =
+                        futures::future::join_all(batch.iter().map(|id| self.get_document(id)))
+                            .await;
                     for (id, result) in batch.iter().zip(results) {
                         match result {
                             Ok(doc) => self.retain_document_id(&doc.id, id),
@@ -318,26 +322,10 @@ impl ApiClient {
             .unwrap_or_else(|| id.to_string())
     }
 
+    /// Fetch one document by ID. The single-document response carries no
+    /// file URL; only list pages do, and that is where binary rehydration
+    /// reads it from.
     pub async fn get_document(&self, id: &str) -> Result<Document, ApiError> {
-        let mut doc: Document = self.get_document_state(id).await?;
-        if let Some(filepath) = doc.filepath.as_deref() {
-            if doc
-                .type_
-                .as_deref()
-                .is_some_and(|kind| kind != "text" && kind != "note")
-            {
-                doc.url = self
-                    .list_documents(Some(filepath))
-                    .await?
-                    .into_iter()
-                    .find(|entry| entry.id == doc.id)
-                    .and_then(|entry| entry.url);
-            }
-        }
-        Ok(doc)
-    }
-
-    async fn get_document_state(&self, id: &str) -> Result<Document, ApiError> {
         let mut doc: Document = self
             .get(&self.namespace_path(&format!("/document/{}", encode_segment(id))))
             .send_with_retry()
@@ -348,20 +336,25 @@ impl ApiClient {
         Ok(doc)
     }
 
-    pub async fn get_document_states(&self, ids: &[&str]) -> Result<Vec<Document>, ApiError> {
-        let mut docs = Vec::with_capacity(ids.len());
+    /// Current state of each requested document, keyed by the ID that was
+    /// asked for. `None` means the server no longer has that document.
+    pub async fn get_document_states(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Option<Document>>, ApiError> {
+        let mut states = std::collections::HashMap::with_capacity(ids.len());
         for batch in ids.chunks(8) {
-            for result in
-                futures::future::join_all(batch.iter().map(|id| self.get_document_state(id))).await
-            {
+            let results =
+                futures::future::join_all(batch.iter().map(|id| self.get_document(id))).await;
+            for (id, result) in batch.iter().zip(results) {
                 match result {
-                    Ok(doc) => docs.push(doc),
-                    Err(ApiError::NotFound) => {}
+                    Ok(doc) => states.insert(id.to_string(), Some(doc)),
+                    Err(ApiError::NotFound) => states.insert(id.to_string(), None),
                     Err(error) => return Err(error),
-                }
+                };
             }
         }
-        Ok(docs)
+        Ok(states)
     }
 
     pub async fn create_document(
@@ -386,6 +379,9 @@ impl ApiClient {
         if let Some(id) = id {
             body["id"] = serde_json::Value::String(id.to_string());
         }
+        if let Some(task_type) = self.pending_task_type(filepath) {
+            body["taskType"] = serde_json::Value::String(task_type.to_string());
+        }
 
         let response = self
             .post(&self.namespace_path("/document"))
@@ -393,10 +389,20 @@ impl ApiClient {
             .send_with_retry()
             .await;
         match response {
-            Ok(response) => response.parse_json().await,
+            Ok(response) => {
+                let created: CreateDocumentResp = response.parse_json().await?;
+                self.apply_pending_memory_paths().await;
+                Ok(created)
+            }
             Err(ApiError::Conflict(conflict)) if id.is_some() => {
                 let id = id.expect("guarded above");
-                let existing = self.get_document(id).await?;
+                // The path is taken. That is only ours to resolve when the
+                // document holding it is the one this ID created.
+                let existing = match self.get_document(id).await {
+                    Ok(existing) => existing,
+                    Err(ApiError::NotFound) => return Err(ApiError::Conflict(conflict)),
+                    Err(error) => return Err(error),
+                };
                 if existing.id != id || existing.filepath.as_deref() != Some(filepath) {
                     return Err(ApiError::Conflict(conflict));
                 }
@@ -427,9 +433,59 @@ impl ApiClient {
         }
     }
 
-    /// Binary uploads rely on persistent push-queue retries after transient failures.
+    /// Upload a new binary file. Binary uploads rely on persistent
+    /// push-queue retries after transient failures.
     pub async fn create_document_multipart(
         &self,
+        bytes: &[u8],
+        filepath: &str,
+        mime: &str,
+        filename: &str,
+    ) -> Result<CreateDocumentResp, ApiError> {
+        let created = self
+            .send_multipart(
+                reqwest::Method::POST,
+                &self.namespace_path("/document/file"),
+                bytes,
+                filepath,
+                mime,
+                filename,
+            )
+            .await?;
+        self.apply_pending_memory_paths().await;
+        Ok(created)
+    }
+
+    /// Upload a new version of the file behind an existing document.
+    ///
+    /// This is a PATCH on purpose. A POST to the same route replaces the
+    /// whole document, including metadata other callers attached to it, and
+    /// the mount only sends its own stamp. PATCH swaps the file and merges
+    /// the metadata. (The create route cannot be used at all: the path is
+    /// already taken by the document being updated.)
+    pub async fn update_document_multipart(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        filepath: &str,
+        mime: &str,
+        filename: &str,
+    ) -> Result<CreateDocumentResp, ApiError> {
+        self.send_multipart(
+            reqwest::Method::PATCH,
+            &self.namespace_path(&format!("/document/file/{}", encode_segment(id))),
+            bytes,
+            filepath,
+            mime,
+            filename,
+        )
+        .await
+    }
+
+    async fn send_multipart(
+        &self,
+        method: reqwest::Method,
+        path: &str,
         bytes: &[u8],
         filepath: &str,
         mime: &str,
@@ -448,16 +504,16 @@ impl ApiClient {
         let metadata_json =
             serde_json::to_string(&self.mount_metadata()).unwrap_or_else(|_| "{}".to_string());
 
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .part("file", part)
             .text("filepath", filepath.to_string())
             .text("metadata", metadata_json);
+        if let Some(task_type) = self.pending_task_type(filepath) {
+            form = form.text("taskType", task_type);
+        }
 
         let resp = self
-            .authed(
-                self.http
-                    .post(self.url(&self.namespace_path("/document/file"))),
-            )
+            .authed(self.http.request(method, self.url(path)))
             .multipart(form)
             .send()
             .await
@@ -473,6 +529,9 @@ impl ApiClient {
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ApiError::Auth);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(ApiError::NotFound);
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(ApiError::RateLimited);
@@ -532,20 +591,71 @@ impl ApiClient {
         m
     }
 
-    pub async fn update_memory_paths(&self, paths: Vec<String>) -> Result<(), ApiError> {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Body {
-            memory_filesystem_paths: Vec<String>,
+    /// Set which paths in this namespace produce memories.
+    ///
+    /// A namespace only comes into existence with its first document, and
+    /// the settings endpoint does not create one, so on a brand-new
+    /// namespace this returns `Ok(false)` and holds the paths back. Until
+    /// they are stored, creates carry an explicit `taskType` derived from
+    /// them, and the first successful create sends them again.
+    pub async fn update_memory_paths(&self, paths: Vec<String>) -> Result<bool, ApiError> {
+        match self.send_memory_paths(&paths).await {
+            Ok(()) => {
+                *self.pending_memory_paths.lock() = None;
+                Ok(true)
+            }
+            Err(ApiError::NotFound) => {
+                *self.pending_memory_paths.lock() = Some(paths);
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
+    }
 
+    async fn send_memory_paths(&self, paths: &[String]) -> Result<(), ApiError> {
         self.patch(&self.namespace_path(""))
-            .json(&Body {
-                memory_filesystem_paths: paths,
-            })
+            .json(&serde_json::json!({ "memoryFilesystemPaths": paths }))
             .send_with_retry()
             .await?;
         Ok(())
+    }
+
+    async fn apply_pending_memory_paths(&self) {
+        let Some(paths) = self.pending_memory_paths.lock().clone() else {
+            return;
+        };
+        // Several creates finish together on a fresh namespace; one send is
+        // enough. The paths stay pending, and stamped on creates, until it
+        // succeeds.
+        if self.memory_paths_sending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let result = self.send_memory_paths(&paths).await;
+        self.memory_paths_sending.store(false, Ordering::Release);
+        match result {
+            Ok(()) => {
+                let mut pending = self.pending_memory_paths.lock();
+                if pending.as_ref() == Some(&paths) {
+                    *pending = None;
+                }
+                tracing::info!(?paths, "memory paths stored on the new namespace");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "memory paths still pending; retrying after the next create");
+            }
+        }
+    }
+
+    /// While memory paths are pending the server would classify a new file
+    /// with its defaults, so say explicitly what the mount was asked for.
+    fn pending_task_type(&self, filepath: &str) -> Option<&'static str> {
+        let pending = self.pending_memory_paths.lock();
+        let paths = pending.as_ref()?;
+        Some(if memory_path_matches(filepath, paths) {
+            "memory"
+        } else {
+            "superrag"
+        })
     }
 
     /// Bulk delete documents by filepath prefix or exact match.
@@ -618,6 +728,7 @@ impl ApiClient {
         let body = SearchReq {
             query: query.to_string(),
             search_mode: "hybrid".to_string(),
+            threshold: SEARCH_THRESHOLD,
             filepath: filepath.map(String::from),
             include: SearchInclude { documents: true },
         };
@@ -635,7 +746,7 @@ impl ApiClient {
         Ok(response)
     }
 
-    /// Get the memory profile for the container tag.
+    /// Get the memory profile for the namespace.
     pub async fn get_profile(&self) -> Result<ProfileResp, ApiError> {
         self.post_read(&self.namespace_path("/profile"))
             .json(&serde_json::json!({}))
@@ -646,7 +757,7 @@ impl ApiClient {
     }
 
     fn namespace_path(&self, suffix: &str) -> String {
-        format!("/ns/{}{}", encode_segment(&self.container_tag), suffix)
+        format!("/ns/{}{}", encode_segment(&self.namespace), suffix)
     }
 
     // -- private helpers --
@@ -802,6 +913,18 @@ impl ApiResponse {
     async fn parse_json<T: serde::de::DeserializeOwned>(self) -> Result<T, ApiError> {
         Ok(self.0.json().await?)
     }
+}
+
+/// Mirrors how the server matches a filepath against memory paths: a path
+/// ending in `/` is a directory prefix, anything else is an exact file.
+fn memory_path_matches(filepath: &str, paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        if path.ends_with('/') {
+            filepath.starts_with(path.as_str())
+        } else {
+            filepath == path
+        }
+    })
 }
 
 fn encode_segment(value: &str) -> String {

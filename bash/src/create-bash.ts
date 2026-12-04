@@ -11,8 +11,7 @@ type ExecutionLimits = NonNullable<BashOptions["executionLimits"]>;
 
 export interface CreateBashOptions {
   apiKey: string;
-  namespace?: string;
-  containerTag?: string;
+  namespace: string;
   baseURL?: string;
   /** Warm PathIndex at construction. Default true. */
   eagerLoad?: boolean;
@@ -46,10 +45,7 @@ export interface CreateBashResult {
 }
 
 export async function createBash(opts: CreateBashOptions): Promise<CreateBashResult> {
-  if (opts.namespace && opts.containerTag && opts.namespace !== opts.containerTag) {
-    throw new Error("namespace and containerTag must identify the same namespace");
-  }
-  const namespace = opts.namespace ?? opts.containerTag;
+  const namespace = opts.namespace;
   if (!namespace) throw new Error("namespace is required");
   const client = new Supermemory({
     apiKey: opts.apiKey,

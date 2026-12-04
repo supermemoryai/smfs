@@ -5,8 +5,8 @@
 // Run locally with:
 //   SUPERMEMORY_API_KEY=sk-... bun run test:run -- tests/integration.test.ts
 //
-// Each test creates its own container tag (timestamp + random suffix) and
-// best-effort cleans up in afterAll. Cleanup failure logs the tag for manual
+// Each test creates its own namespace (timestamp + random suffix) and
+// best-effort cleans up in afterAll. Cleanup failure logs the namespace for manual
 // removal but does not fail the run.
 
 import { randomBytes } from "node:crypto";
@@ -15,7 +15,7 @@ import { createBash } from "../src/create-bash.js";
 import type { SupermemoryVolume } from "../src/volume.js";
 
 const apiKey = process.env.SUPERMEMORY_API_KEY;
-const containerTag = `bash_integ_${Date.now()}_${randomBytes(3).toString("hex")}`;
+const namespace = `bash_integ_${Date.now()}_${randomBytes(3).toString("hex")}`;
 
 const seedFiles: Array<[string, string]> = [
   ["/todo.md", "- [ ] write the report\n- [ ] review pull requests\n- [x] respond to mom\n"],
@@ -49,7 +49,7 @@ async function waitTerminal(
 ): Promise<string | null> {
   const start = Date.now();
   while (Date.now() - start < max) {
-    const got = await volume.client.documents.get(volume.containerTag, id);
+    const got = await volume.client.documents.get(volume.namespace, id);
     if (got.system.status === "done" || got.system.status === "failed") return got.system.status;
     await new Promise((r) => setTimeout(r, 1500));
   }
@@ -63,7 +63,7 @@ describe.skipIf(!apiKey)("integration: live container end-to-end", () => {
   beforeAll(async () => {
     const created = await createBash({
       apiKey: apiKey as string,
-      containerTag,
+      namespace,
       eagerLoad: true,
       eagerContent: true,
     });
@@ -90,7 +90,7 @@ describe.skipIf(!apiKey)("integration: live container end-to-end", () => {
       await volume.removeByPrefix("/");
     } catch (err) {
       console.warn(
-        `[integration] cleanup failed for container '${containerTag}': ${(err as Error).message}. Inspect / delete manually.`,
+        `[integration] cleanup failed for namespace '${namespace}': ${(err as Error).message}. Inspect / delete manually.`,
       );
     }
   }, 60_000);
@@ -220,7 +220,7 @@ describe.skipIf(!apiKey)("integration: live container end-to-end", () => {
     expect(copiedId).toBeTruthy();
     expect(copiedId).not.toBe(sourceId);
     if (!copiedId) throw new Error("Copy did not produce a document ID");
-    const copied = await volume.client.documents.get(containerTag, copiedId);
+    const copied = await volume.client.documents.get(namespace, copiedId);
     expect((copied.system as { filepath?: string }).filepath).toBe("/todo-backup.md");
   });
 

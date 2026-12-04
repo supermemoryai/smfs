@@ -8,16 +8,16 @@ use smfs_core::daemon::protocol::{Request, Response};
 
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Container tag of the mount. Defaults to the tag from the nearest
+    /// Namespace of the mount. Defaults to the namespace from the nearest
     /// `.smfs` marker walking up from the current dir.
-    pub tag: Option<String>,
+    pub namespace: Option<String>,
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let tag = super::status::resolve_tag(args.tag)?;
-    let resp = send_request(&tag, Request::Sync)
+    let namespace = super::status::resolve_namespace(args.namespace)?;
+    let resp = send_request(&namespace, Request::Sync)
         .await
-        .with_context(|| format!("sync for tag '{tag}'"))?;
+        .with_context(|| format!("sync for namespace '{namespace}'"))?;
     match resp {
         Response::SyncDone {
             pulled,

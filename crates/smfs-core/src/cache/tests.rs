@@ -484,12 +484,10 @@ fn doc_with(id: &str, filepath: &str, type_: &str, content: &str, status: &str) 
     Document {
         id: id.to_string(),
         filepath: Some(filepath.to_string()),
-        custom_id: None,
         title: None,
         summary: None,
         content: Some(content.to_string()),
         status: status.to_string(),
-        container_tags: None,
         created_at: "2026-01-01T00:00:00.000Z".to_string(),
         updated_at: "2026-01-01T00:00:00.000Z".to_string(),
         metadata: None,
@@ -712,7 +710,7 @@ async fn test_lookup_burst_does_not_block_on_api() {
     let api = Arc::new(crate::api::ApiClient::new(
         "http://127.0.0.1:1",
         "test-key",
-        "test-tag",
+        "test-namespace",
     ));
     let db = Arc::new(super::db::Db::open_in_memory().unwrap());
     let fs = Arc::new(SupermemoryFs::with_api(db, api));
@@ -751,7 +749,7 @@ async fn test_readdir_on_empty_dir_does_not_block_on_api() {
     let api = Arc::new(crate::api::ApiClient::new(
         "http://127.0.0.1:1",
         "test-key",
-        "test-tag",
+        "test-namespace",
     ));
     let db = Arc::new(super::db::Db::open_in_memory().unwrap());
     let fs = Arc::new(SupermemoryFs::with_api(db, api));
@@ -782,4 +780,439 @@ async fn test_readdir_on_empty_dir_does_not_block_on_api() {
         elapsed < std::time::Duration::from_millis(500),
         "readdir burst took {elapsed:?}; empty-dir hot path may be blocking on API"
     );
+}
+
+// ─── API v5 identity and sync-state regressions ─────────────────────
+
+fn pathless_doc(id: &str, content: &str) -> Document {
+    let mut doc = doc_with(id, "", "text", content, "done");
+    doc.filepath = None;
+    doc
+}
+
+async fn read_file(fs: &SupermemoryFs, name: &str) -> Option<Vec<u8>> {
+    let attr = fs.lookup(ROOT, name).await.unwrap()?;
+    Some(fs.db().read_all_content(attr.ino))
+}
+
+fn online_fs() -> Arc<SupermemoryFs> {
+    let api = Arc::new(crate::api::ApiClient::new(
+        "http://127.0.0.1:1",
+        "test-key",
+        "test-namespace",
+    ));
+    let db = Arc::new(super::db::Db::open_in_memory().unwrap());
+    Arc::new(SupermemoryFs::with_api(db, api))
+}
+
+// A document without a filepath is shown as `<id>.md`. Under v5 that ID is
+// caller-chosen, so it can equal a real file's name.
+#[tokio::test]
+async fn test_pathless_doc_does_not_take_over_explicit_file() {
+    let fs = fs();
+    fs.reconcile_one(&doc_with("doc-a", "/report.md", "text", "explicit", "done"))
+        .unwrap();
+    fs.reconcile_one(&pathless_doc("report", "pathless"))
+        .unwrap();
+
+    assert_eq!(
+        read_file(&fs, "report.md").await.as_deref(),
+        Some(&b"explicit"[..])
+    );
+    let explicit_ino = fs.lookup(ROOT, "report.md").await.unwrap().unwrap().ino;
+    assert_eq!(
+        fs.db().get_remote_id(explicit_ino).as_deref(),
+        Some("doc-a")
+    );
+
+    let pathless_ino = fs
+        .db()
+        .ino_by_remote_id("report")
+        .expect("pathless doc kept");
+    assert_ne!(pathless_ino, explicit_ino);
+    assert_eq!(fs.db().read_all_content(pathless_ino), b"pathless");
+}
+
+#[tokio::test]
+async fn test_explicit_file_does_not_take_over_pathless_doc() {
+    let fs = fs();
+    fs.reconcile_one(&pathless_doc("report", "pathless"))
+        .unwrap();
+    fs.reconcile_one(&doc_with("doc-a", "/report.md", "text", "explicit", "done"))
+        .unwrap();
+
+    assert_eq!(
+        read_file(&fs, "report.md").await.as_deref(),
+        Some(&b"explicit"[..])
+    );
+    let explicit_ino = fs.lookup(ROOT, "report.md").await.unwrap().unwrap().ino;
+    assert_eq!(
+        fs.db().get_remote_id(explicit_ino).as_deref(),
+        Some("doc-a")
+    );
+
+    let pathless_ino = fs
+        .db()
+        .ino_by_remote_id("report")
+        .expect("pathless doc kept");
+    assert_ne!(pathless_ino, explicit_ino);
+    assert_eq!(fs.db().read_all_content(pathless_ino), b"pathless");
+}
+
+#[tokio::test]
+async fn test_pathless_doc_keeps_its_name_across_passes() {
+    let fs = fs();
+    fs.reconcile_one(&doc_with("doc-a", "/report.md", "text", "explicit", "done"))
+        .unwrap();
+    fs.reconcile_one(&pathless_doc("report", "first")).unwrap();
+    let ino = fs.db().ino_by_remote_id("report").unwrap();
+
+    let mut newer = pathless_doc("report", "second");
+    newer.updated_at = "2026-01-02T00:00:00.000Z".to_string();
+    fs.reconcile_one(&newer).unwrap();
+
+    assert_eq!(fs.db().ino_by_remote_id("report"), Some(ino));
+    assert_eq!(fs.db().read_all_content(ino), b"second");
+    assert_eq!(
+        read_file(&fs, "report.md").await.as_deref(),
+        Some(&b"explicit"[..])
+    );
+}
+
+#[tokio::test]
+async fn test_pathless_doc_with_unsafe_id_gets_one_root_file() {
+    let fs = fs();
+    for id in ["../escape", "a/b/c", "..", &"x".repeat(255)] {
+        fs.reconcile_one(&pathless_doc(id, "body")).unwrap();
+        assert!(
+            fs.db().ino_by_remote_id(id).is_some(),
+            "no file for id {id:?}"
+        );
+    }
+    let names = fs.readdir(ROOT).await.unwrap().unwrap();
+    assert_eq!(names.len(), 4, "expected four root files, got {names:?}");
+    for name in &names {
+        assert!(
+            name.len() <= 255 && name.ends_with(".md"),
+            "bad name {name:?}"
+        );
+        assert!(!name.starts_with('.'), "hidden or dot name {name:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_plain_ids_keep_the_plain_name() {
+    let fs = fs();
+    fs.reconcile_one(&pathless_doc("zL6uf4sYb1S3no9xt4foui", "body"))
+        .unwrap();
+    assert!(fs
+        .lookup(ROOT, "zL6uf4sYb1S3no9xt4foui.md")
+        .await
+        .unwrap()
+        .is_some());
+}
+
+// The status poller applies an answer that may be older than a local
+// unlink. It must refresh mapped files only, never bring one back.
+#[tokio::test]
+async fn test_inflight_reconcile_never_recreates_an_unlinked_file() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = fs();
+    let doc = doc_with("doc-a", "/gone.md", "text", "body", "done");
+    fs.reconcile_one(&doc).unwrap();
+    fs.unlink(ROOT, "gone.md").await.unwrap();
+
+    let outcome = fs.reconcile_inflight_document(&doc).unwrap();
+    assert_eq!(outcome, ReconcileOutcome::Unchanged);
+    assert!(fs.lookup(ROOT, "gone.md").await.unwrap().is_none());
+    assert!(fs.db().ino_by_remote_id("doc-a").is_none());
+}
+
+#[tokio::test]
+async fn test_inflight_reconcile_does_not_undo_a_local_rename() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = fs();
+    let doc = doc_with("doc-a", "/old.md", "text", "body", "done");
+    fs.reconcile_one(&doc).unwrap();
+    fs.rename(ROOT, "old.md", ROOT, "new.md").await.unwrap();
+
+    let mut newer = doc.clone();
+    newer.updated_at = "2026-01-02T00:00:00.000Z".to_string();
+    let outcome = fs.reconcile_inflight_document(&newer).unwrap();
+    assert_eq!(outcome, ReconcileOutcome::DeferredProcessing);
+    assert!(fs.lookup(ROOT, "new.md").await.unwrap().is_some());
+    assert!(fs.lookup(ROOT, "old.md").await.unwrap().is_none());
+}
+
+// The push worker clears the dirty mark with the value it saw before it read
+// the content. A write that landed during the upload must stay dirty, or its
+// close would enqueue nothing and a pull could overwrite it.
+#[tokio::test]
+async fn test_upload_ack_keeps_a_newer_write_dirty() {
+    let fs = online_fs();
+    let (attr, handle) = fs
+        .create_file(ROOT, "note.md", 0o644, UID, GID)
+        .await
+        .unwrap();
+    handle.write(0, b"one").await.unwrap();
+    let seen_by_worker = fs.dirty_since_of(attr.ino);
+    assert!(seen_by_worker.is_some());
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    handle.write(0, b"two").await.unwrap();
+    fs.db().clear_dirty_if_unchanged(attr.ino, seen_by_worker);
+    assert!(
+        fs.dirty_since_of(attr.ino).is_some(),
+        "newer write lost its dirty mark"
+    );
+
+    handle.flush().await.unwrap();
+    assert!(
+        fs.push_queue_inspect("/note.md").is_some(),
+        "newer write was never queued"
+    );
+
+    let current = fs.dirty_since_of(attr.ino);
+    fs.db().clear_dirty_if_unchanged(attr.ino, current);
+    assert!(fs.dirty_since_of(attr.ino).is_none());
+}
+
+#[tokio::test]
+async fn test_read_only_close_enqueues_nothing() {
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/note.md", "text", "body", "done"))
+        .unwrap();
+    let attr = fs.lookup(ROOT, "note.md").await.unwrap().unwrap();
+    let handle = fs.open(attr.ino, libc::O_RDONLY).await.unwrap();
+    handle.read(0, 4).await.unwrap();
+    handle.flush().await.unwrap();
+    assert_eq!(fs.push_queue_len(), 0);
+}
+
+// Shortening a file arrives as SETATTR with no write or close after it.
+#[tokio::test]
+async fn test_truncate_enqueues_an_update() {
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with(
+        "doc-a",
+        "/note.md",
+        "text",
+        "fifteen bytes!!",
+        "done",
+    ))
+    .unwrap();
+    let attr = fs.lookup(ROOT, "note.md").await.unwrap().unwrap();
+
+    let shrink = SetAttr {
+        size: Some(7),
+        ..Default::default()
+    };
+    fs.setattr(attr.ino, shrink).await.unwrap();
+
+    assert_eq!(fs.db().read_all_content(attr.ino), b"fifteen");
+    let row = fs
+        .push_queue_inspect("/note.md")
+        .expect("truncate must queue an upload");
+    assert_eq!(row.op, "update");
+    assert_eq!(row.remote_id.as_deref(), Some("doc-a"));
+}
+
+#[tokio::test]
+async fn test_setattr_with_unchanged_size_is_not_an_edit() {
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/note.md", "text", "body", "done"))
+        .unwrap();
+    let attr = fs.lookup(ROOT, "note.md").await.unwrap().unwrap();
+
+    let same = SetAttr {
+        size: Some(4),
+        ..Default::default()
+    };
+    fs.setattr(attr.ino, same).await.unwrap();
+
+    assert!(fs.dirty_since_of(attr.ino).is_none());
+    assert_eq!(fs.push_queue_len(), 0);
+}
+
+#[tokio::test]
+async fn test_unlink_queues_delete_for_the_mapped_document() {
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/note.md", "text", "body", "done"))
+        .unwrap();
+    fs.unlink(ROOT, "note.md").await.unwrap();
+
+    let row = fs.push_queue_inspect("/note.md").expect("delete queued");
+    assert_eq!(row.op, "delete");
+    assert_eq!(row.remote_id.as_deref(), Some("doc-a"));
+}
+
+// A daemon killed mid-request leaves its row marked inflight; nothing would
+// ever claim it again.
+#[test]
+fn test_stale_inflight_rows_are_released() {
+    let db = Db::open_in_memory().unwrap();
+    db.push_queue_upsert("/a.md", PushOp::Create, Some(2), None, None, 1);
+    assert!(db.push_queue_claim_next(10).is_some());
+    assert!(db.push_queue_claim_next(10).is_none());
+
+    assert_eq!(db.push_queue_release_inflight(), 1);
+    assert!(db.push_queue_claim_next(10).is_some());
+}
+
+#[test]
+fn test_create_attempt_marker_round_trips() {
+    let db = Db::open_in_memory().unwrap();
+    assert!(!db.create_attempted(7));
+    db.set_create_attempted(7, true);
+    assert!(db.create_attempted(7));
+    assert!(!db.create_attempted(8));
+    db.set_create_attempted(7, false);
+    assert!(!db.create_attempted(7));
+}
+
+// A rejected upload is parked. The error file tells the user to copy the
+// source again, so a real write, a delete, or a rename has to un-park it;
+// merely closing the file must not.
+#[tokio::test]
+async fn test_rejected_upload_is_retried_after_a_new_write() {
+    let fs = online_fs();
+    let (attr, handle) = fs
+        .create_file(ROOT, "doc.pdf", 0o644, UID, GID)
+        .await
+        .unwrap();
+    handle.write(0, b"first").await.unwrap();
+    handle.flush().await.unwrap();
+    let rejected_at = fs.dirty_since_of(attr.ino).unwrap() + 1_000;
+    fs.db()
+        .push_queue_poison("/doc.pdf", 409, "rejected", rejected_at);
+    assert!(fs.db().push_queue_claim_next(i64::MAX).is_none());
+
+    // Closing without a newer write leaves the row parked.
+    handle.flush().await.unwrap();
+    assert!(fs.db().push_queue_claim_next(i64::MAX).is_none());
+
+    fs.db().set_dirty_since(attr.ino, Some(rejected_at + 1));
+    handle.flush().await.unwrap();
+    let job = fs
+        .db()
+        .push_queue_claim_next(i64::MAX)
+        .expect("a write after the rejection must be sent");
+    assert_eq!(job.filepath, "/doc.pdf");
+}
+
+#[tokio::test]
+async fn test_rejected_upload_is_retried_after_rename_or_delete() {
+    let fs = online_fs();
+    let (_, handle) = fs
+        .create_file(ROOT, "README", 0o644, UID, GID)
+        .await
+        .unwrap();
+    handle.write(0, b"no extension").await.unwrap();
+    handle.flush().await.unwrap();
+    fs.db()
+        .push_queue_poison("/README", 400, "invalid filepath", i64::MAX / 2);
+
+    fs.rename(ROOT, "README", ROOT, "README.md").await.unwrap();
+    let job = fs
+        .db()
+        .push_queue_claim_next(i64::MAX)
+        .expect("renaming to a valid name must retry the upload");
+    assert_eq!(job.filepath, "/README.md");
+    assert_eq!(job.op, PushOp::Create);
+    fs.db()
+        .push_queue_finalize_failure("/README.md", "retry", 0, 0);
+
+    fs.db()
+        .push_queue_poison("/README.md", 400, "rejected again", i64::MAX / 2);
+    fs.unlink(ROOT, "README.md").await.unwrap();
+    let job = fs
+        .db()
+        .push_queue_claim_next(i64::MAX)
+        .expect("deleting a parked file must still be sent");
+    assert_eq!(job.op, PushOp::Delete);
+}
+
+// The server stores trimmed text. Its copy of what we just uploaded must not
+// replace the bytes the user wrote.
+#[tokio::test]
+async fn test_server_trimmed_echo_keeps_local_bytes() {
+    let fs = fs();
+    fs.reconcile_one(&doc_with("doc-a", "/note.md", "text", "hello", "done"))
+        .unwrap();
+    let attr = fs.lookup(ROOT, "note.md").await.unwrap().unwrap();
+    let handle = fs.open(attr.ino, libc::O_RDWR).await.unwrap();
+    handle.write(0, b"hello world\n").await.unwrap();
+    fs.db().set_dirty_since(attr.ino, None);
+
+    let mut echo = doc_with("doc-a", "/note.md", "text", "hello world", "done");
+    echo.updated_at = "2026-01-02T00:00:00.000Z".to_string();
+    fs.reconcile_one(&echo).unwrap();
+    assert_eq!(fs.db().read_all_content(attr.ino), b"hello world\n");
+
+    let mut edited = echo.clone();
+    edited.content = Some("hello there".to_string());
+    edited.updated_at = "2026-01-03T00:00:00.000Z".to_string();
+    fs.reconcile_one(&edited).unwrap();
+    assert_eq!(fs.db().read_all_content(attr.ino), b"hello there");
+}
+
+// Our previous upload finishes processing after a newer local edit was made.
+// Its `updatedAt` is later than that edit, but it must not overwrite it.
+#[tokio::test]
+async fn test_echo_of_previous_upload_does_not_overwrite_a_pending_edit() {
+    use crate::cache::fs::ReconcileOutcome;
+
+    let fs = online_fs();
+    fs.reconcile_one(&doc_with("doc-a", "/note.md", "text", "one", "done"))
+        .unwrap();
+    let attr = fs.lookup(ROOT, "note.md").await.unwrap().unwrap();
+    let handle = fs.open(attr.ino, libc::O_RDWR).await.unwrap();
+    handle.write(0, b"two").await.unwrap();
+    handle.flush().await.unwrap();
+
+    let mut echo = doc_with("doc-a", "/note.md", "text", "one", "done");
+    echo.updated_at = "2999-01-01T00:00:00.000Z".to_string();
+    for outcome in [
+        fs.reconcile_inflight_document(&echo).unwrap(),
+        fs.reconcile_one(&echo).unwrap(),
+    ] {
+        assert_eq!(outcome, ReconcileOutcome::SkippedDirty);
+    }
+    assert_eq!(fs.db().read_all_content(attr.ino), b"two");
+}
+
+// `profile.md` at the root is the virtual profile. A document whose ID is
+// `profile` must not be given that name, or its content could never be read.
+#[tokio::test]
+async fn test_pathless_doc_named_profile_does_not_hide_behind_the_virtual_file() {
+    let fs = fs();
+    fs.reconcile_one(&pathless_doc("profile", "a real document"))
+        .unwrap();
+    let ino = fs.db().ino_by_remote_id("profile").expect("file created");
+    let names = fs.readdir(ROOT).await.unwrap().unwrap();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_ne!(names[0], "profile.md");
+    assert_eq!(fs.lookup(ROOT, &names[0]).await.unwrap().unwrap().ino, ino);
+    assert_eq!(fs.db().read_all_content(ino), b"a real document");
+}
+
+// A failed document is final until someone writes to it again; polling it
+// every second for the life of the mount achieves nothing.
+#[test]
+fn test_failed_documents_are_not_polled() {
+    let db = Db::open_in_memory().unwrap();
+    for (ino, status) in [
+        (10, None),
+        (11, Some("queued")),
+        (12, Some("failed")),
+        (13, Some("done")),
+    ] {
+        db.set_remote_id(ino, &format!("doc-{ino}"));
+        db.set_mirrored_state(ino, None, status, Some(1));
+    }
+    let mut waiting: Vec<u64> = db.inodes_awaiting_done().iter().map(|r| r.ino).collect();
+    waiting.sort_unstable();
+    assert_eq!(waiting, vec![10, 11]);
 }

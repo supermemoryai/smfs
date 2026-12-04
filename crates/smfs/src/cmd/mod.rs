@@ -39,7 +39,7 @@ pub enum Command {
     /// Show the currently-authenticated user, org, and API endpoint
     Whoami(whoami::Args),
 
-    /// Mount a Supermemory container at a local path
+    /// Mount a Supermemory namespace at a local path
     Mount(mount::Args),
 
     /// Unmount a running supermemoryfs mount
@@ -54,7 +54,7 @@ pub enum Command {
     /// Tail a running daemon's log
     Logs(logs::Args),
 
-    /// Semantic search across files in a container
+    /// Semantic search across files in a namespace
     Grep(grep::Args),
 
     /// Install the grep shell wrapper for transparent semantic search

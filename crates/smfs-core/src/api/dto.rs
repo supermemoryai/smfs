@@ -16,12 +16,10 @@ pub type MetadataMap = HashMap<String, serde_json::Value>;
 pub struct Document {
     pub id: String,
     pub filepath: Option<String>,
-    pub custom_id: Option<String>,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub content: Option<String>,
     pub status: String,
-    pub container_tags: Option<Vec<String>>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -63,7 +61,6 @@ pub struct UpdateDocumentReq {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListDocumentsReq {
-    pub container_tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filepath: Option<String>,
     pub limit: u32,
@@ -85,13 +82,6 @@ pub struct ListDocumentsResp {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProcessingDocumentsResp {
-    pub documents: Vec<Document>,
-    pub total_count: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Pagination {
     pub current_page: u32,
     #[serde(default)]
@@ -100,27 +90,12 @@ pub struct Pagination {
     pub total_pages: u32,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkDeleteReq {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ids: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container_tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filepath: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkDeleteResp {
     pub success: bool,
     pub deleted_count: u32,
 }
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileReq {}
 
 #[derive(Debug, Deserialize)]
 pub struct ProfileResp {
@@ -141,6 +116,7 @@ pub struct Profile {
 pub struct SearchReq {
     pub query: String,
     pub search_mode: String,
+    pub threshold: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filepath: Option<String>,
     pub include: SearchInclude,
@@ -196,12 +172,10 @@ impl From<NamespaceDocument> for Document {
         Self {
             id: doc.id,
             filepath: doc.system.filepath,
-            custom_id: None,
             title: doc.title,
             summary: doc.summary,
             content: doc.content,
             status: doc.system.status,
-            container_tags: None,
             created_at: doc.system.created_at,
             updated_at: doc.system.updated_at,
             metadata: doc.metadata,

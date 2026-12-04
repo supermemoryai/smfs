@@ -10,10 +10,10 @@
 //!
 //! ```text
 //! <cache_dir>/
-//! ├── <tag>.db                  # SQLite cache (already existed pre-M9)
-//! ├── sockets/<tag>.sock        # Unix IPC socket
-//! ├── pids/<tag>.pid            # daemon pid
-//! └── logs/<tag>.log            # per-tag rolling log
+//! ├── <namespace>.db                  # SQLite cache (already existed pre-M9)
+//! ├── sockets/<namespace>.sock        # Unix IPC socket
+//! ├── pids/<namespace>.pid            # daemon pid
+//! └── logs/<namespace>.log            # per-namespace rolling log
 //! ```
 
 pub mod client;
@@ -37,17 +37,17 @@ pub fn startup_dir() -> PathBuf {
     cache_dir().join("startup")
 }
 
-pub fn socket_path(tag: &str) -> PathBuf {
-    sockets_dir().join(format!("{tag}.sock"))
+pub fn socket_path(namespace: &str) -> PathBuf {
+    sockets_dir().join(format!("{namespace}.sock"))
 }
-pub fn pid_path(tag: &str) -> PathBuf {
-    pids_dir().join(format!("{tag}.pid"))
+pub fn pid_path(namespace: &str) -> PathBuf {
+    pids_dir().join(format!("{namespace}.pid"))
 }
-pub fn log_path(tag: &str) -> PathBuf {
-    logs_dir().join(format!("{tag}.log"))
+pub fn log_path(namespace: &str) -> PathBuf {
+    logs_dir().join(format!("{namespace}.log"))
 }
-pub fn startup_path(tag: &str) -> PathBuf {
-    startup_dir().join(format!("{tag}.json"))
+pub fn startup_path(namespace: &str) -> PathBuf {
+    startup_dir().join(format!("{namespace}.json"))
 }
 
 /// Create `sockets/`, `pids/`, `logs/` subdirectories if missing.
@@ -75,27 +75,27 @@ pub fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Read the pid from a per-tag pid file, or return None.
-pub fn read_pid(tag: &str) -> Option<u32> {
-    std::fs::read_to_string(pid_path(tag))
+/// Read the pid from a per-namespace pid file, or return None.
+pub fn read_pid(namespace: &str) -> Option<u32> {
+    std::fs::read_to_string(pid_path(namespace))
         .ok()
         .and_then(|s| s.trim().parse().ok())
 }
 
 /// Remove leftover socket/pid files from a previous run whose daemon
 /// isn't alive anymore. Returns true if anything was cleaned.
-pub fn cleanup_stale(tag: &str) -> bool {
+pub fn cleanup_stale(namespace: &str) -> bool {
     let mut cleaned = false;
-    match read_pid(tag) {
+    match read_pid(namespace) {
         Some(pid) if !pid_alive(pid) => {
-            let _ = std::fs::remove_file(pid_path(tag));
-            let _ = std::fs::remove_file(socket_path(tag));
-            let _ = std::fs::remove_file(startup_path(tag));
+            let _ = std::fs::remove_file(pid_path(namespace));
+            let _ = std::fs::remove_file(socket_path(namespace));
+            let _ = std::fs::remove_file(startup_path(namespace));
             cleaned = true;
         }
-        None if socket_path(tag).exists() => {
-            let _ = std::fs::remove_file(socket_path(tag));
-            let _ = std::fs::remove_file(startup_path(tag));
+        None if socket_path(namespace).exists() => {
+            let _ = std::fs::remove_file(socket_path(namespace));
+            let _ = std::fs::remove_file(startup_path(namespace));
             cleaned = true;
         }
         _ => {}

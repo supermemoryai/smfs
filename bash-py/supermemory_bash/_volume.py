@@ -13,6 +13,11 @@ from ._path_index import PathIndex
 from ._session_cache import DocStatus, SessionCache
 from ._validation import ValidationCtx, assert_writable
 
+# Minimum similarity for sgrep results. This is the cutoff the v4 search route
+# applied by default; v5 defaults to 0.3, which would return noticeably weaker
+# matches for the same query than before the migration.
+SEARCH_THRESHOLD = 0.6
+
 
 def _normalize_status(s: str) -> DocStatus:
     if s == "done":
@@ -107,18 +112,20 @@ class SupermemoryVolume:
     def __init__(
         self,
         client: SupermemoryClient,
-        container_tag: str,
+        namespace: str,
         *,
         path_index: PathIndex | None = None,
         cache: SessionCache | None = None,
         cache_ttl_ms: int | None = 150_000,
     ) -> None:
         self.client = client
-        self.container_tag = container_tag
+        self.namespace = namespace
         self.path_index = path_index or PathIndex()
         self.cache = cache or SessionCache(ttl_ms=cache_ttl_ms)
         self._all_paths_cache: tuple[list[str], float] | None = None
         self._last_configured_paths: str | None = None
+        # Memory paths the namespace could not take yet; see configure_memory_paths.
+        self._pending_memory_paths: list[str] | None = None
 
     async def _iter_container(
         self,
@@ -134,7 +141,7 @@ class SupermemoryVolume:
             }
             if filepath is not None:
                 params["filepath"] = filepath
-            resp = await self.client.documents_list(self.container_tag, params)
+            resp = await self.client.documents_list(self.namespace, params)
             for m in resp.get("memories", []):
                 yield m
             total_pages = resp.get("pagination", {}).get("totalPages", 1)
@@ -147,7 +154,7 @@ class SupermemoryVolume:
         if isinstance(cached, str):
             return cached
         try:
-            resp = await self.client.documents_list(self.container_tag, {
+            resp = await self.client.documents_list(self.namespace, {
                 "limit": 1,
                 "page": 1,
                 "filepath": path,
@@ -178,22 +185,28 @@ class SupermemoryVolume:
         existing = self.path_index.resolve(path)
         try:
             if existing:
-                resp = await self.client.documents_update(self.container_tag, existing, {
+                resp = await self.client.documents_update(self.namespace, existing, {
                     "content": content,
                     "filepath": path,
                 })
                 doc_id = resp.get("id", existing)
                 server_status = resp.get("status", "unknown")
             else:
-                resp = await self.client.documents_add(self.container_tag, {
+                params: dict[str, Any] = {
                     "content": content,
                     "id": str(uuid4()),
                     "filepath": path,
-                })
+                }
+                task_type = self._pending_task_type(path)
+                if task_type:
+                    params["taskType"] = task_type
+                resp = await self.client.documents_add(self.namespace, params)
                 doc_id = resp["id"]
                 server_status = resp.get("status", "unknown")
         except Exception as err:
             raise eio(f"add_doc({path}): {err}") from err
+        if not existing:
+            await self._apply_pending_memory_paths()
 
         status = _normalize_status(server_status)
         self.path_index.insert(path, doc_id)
@@ -213,7 +226,7 @@ class SupermemoryVolume:
         if cached and isinstance(cached.content, str):
             return cached.content
         try:
-            resp = await self.client.profile(self.container_tag)
+            resp = await self.client.profile(self.namespace)
         except Exception as err:
             raise eio(f"profile: {err}") from err
         body = format_profile(resp)
@@ -232,7 +245,7 @@ class SupermemoryVolume:
                 return DocResult(id=doc_id, content=cached.content, status=cached.status)
 
         try:
-            resp = await self.client.documents_list(self.container_tag, {
+            resp = await self.client.documents_list(self.namespace, {
                 "limit": 1,
                 "page": 1,
                 "includeContent": True,
@@ -248,7 +261,9 @@ class SupermemoryVolume:
             return None
 
         status = _normalize_status(m.get("status", "unknown"))
-        raw_content: str = m.get("content", "")
+        # A document still being processed has no published text yet (null).
+        published = m.get("content")
+        raw_content: str = published if isinstance(published, str) else ""
         content = raw_content
         error_reason: str | None = None
 
@@ -267,7 +282,9 @@ class SupermemoryVolume:
 
         if m.get("id"):
             self.path_index.insert(path, m["id"])
-        self.cache.set(path, content, status)
+        # It reads as empty for now, but that is not cached, so the next read asks again.
+        if isinstance(published, str) or status == "failed":
+            self.cache.set(path, content, status)
         return DocResult(id=m["id"], content=content, status=status, error_reason=error_reason)
 
     async def remove_doc(self, path: str) -> None:
@@ -276,7 +293,7 @@ class SupermemoryVolume:
             return
 
         try:
-            await self.client.documents_delete(self.container_tag, doc_id)
+            await self.client.documents_delete(self.namespace, doc_id)
         except Exception as err:
             status = getattr(err, "response", None)
             status_code = getattr(status, "status_code", None) if status else None
@@ -301,7 +318,7 @@ class SupermemoryVolume:
         failed_ids: set[str] = set()
         any_unattributed = False
         try:
-            resp = await self.client.documents_delete_bulk(self.container_tag, {
+            resp = await self.client.documents_delete_bulk(self.namespace, {
                 "filepath": filter_arg,
             })
             deleted = resp.get("deletedCount", 0)
@@ -339,30 +356,30 @@ class SupermemoryVolume:
             if isinstance(fp, str) and fp.startswith(prefix):
                 matches.append((m["id"], fp))
         if not matches:
+            self._evict_synthetic_under(prefix)
             return RemoveByPrefixResult()
 
         deleted = 0
         errors: list[Exception] = []
+        # Tracked by ID rather than parsed back out of the messages: IDs may contain colons.
+        failed_ids: set[str] = set()
         for i in range(0, len(matches), 100):
             batch = matches[i : i + 100]
             try:
                 resp = await self.client.documents_delete_bulk(
-                    self.container_tag, {"ids": [item[0] for item in batch]}
+                    self.namespace, {"ids": [item[0] for item in batch]}
                 )
                 deleted += resp.get("deletedCount", 0)
                 for e in resp.get("errors", []):
+                    failed_ids.add(str(e.get("id")))
                     errors.append(Exception(f"{e.get('id')}: {e.get('error')}"))
             except Exception as err:
                 for item in batch:
+                    failed_ids.add(item[0])
                     errors.append(Exception(f"{item[0]}: {err}"))
 
-        erred_ids = set()
-        for e in errors:
-            eid = str(e).split(":")[0].strip()
-            if eid:
-                erred_ids.add(eid)
         for doc_id, fp in matches:
-            if doc_id not in erred_ids:
+            if doc_id not in failed_ids:
                 self.path_index.remove(fp)
                 self.cache.delete(fp)
         if not errors:
@@ -378,7 +395,7 @@ class SupermemoryVolume:
             raise eexist(to_path)
 
         try:
-            await self.client.documents_update(self.container_tag, doc_id, {
+            await self.client.documents_update(self.namespace, doc_id, {
                 "filepath": to_path,
             })
         except Exception as err:
@@ -468,7 +485,7 @@ class SupermemoryVolume:
             if len(paths) > self.ALL_PATHS_HARD_CAP:
                 raise eio(
                     f"list_all_paths exceeded {self.ALL_PATHS_HARD_CAP} docs "
-                    f"in container '{self.container_tag}'"
+                    f"in namespace '{self.namespace}'"
                 )
         paths.sort()
         self._all_paths_cache = (paths, time.monotonic() * 1000)
@@ -509,7 +526,7 @@ class SupermemoryVolume:
                 )
 
         try:
-            resp = await self.client.documents_list(self.container_tag, {
+            resp = await self.client.documents_list(self.namespace, {
                 "limit": 1,
                 "page": 1,
                 "includeContent": True,
@@ -525,10 +542,12 @@ class SupermemoryVolume:
             return None
 
         status = _normalize_status(m.get("status", "unknown"))
-        raw_content: str = m.get("content", "")
+        published = m.get("content")
+        raw_content: str = published if isinstance(published, str) else ""
         if m.get("id"):
             self.path_index.insert(path, m["id"])
-        self.cache.set(path, raw_content, status)
+        if isinstance(published, str):
+            self.cache.set(path, raw_content, status)
 
         updated = m.get("updatedAt", "")
         mtime = 0.0
@@ -599,11 +618,12 @@ class SupermemoryVolume:
             body: dict[str, Any] = {
                 "query": q,
                 "searchMode": "hybrid",
+                "threshold": SEARCH_THRESHOLD,
                 "include": {"documents": True},
             }
             if filepath is not None:
                 body["filepath"] = filepath
-            resp = await self.client.search_memories(self.container_tag, body)
+            resp = await self.client.search_memories(self.namespace, body)
         except Exception as err:
             raise eio(f"search({q}): {err}") from err
 
@@ -637,13 +657,47 @@ class SupermemoryVolume:
         return SearchResp(results=out)
 
     async def configure_memory_paths(self, paths: list[str]) -> None:
+        """Set which paths in this namespace produce memories.
+
+        A namespace only exists once it holds a document, and the settings
+        endpoint does not create one. On a brand-new namespace the paths are
+        held back: new files carry an explicit ``taskType`` derived from them,
+        and the first successful write stores them.
+        """
         key = json.dumps(paths)
-        if self._last_configured_paths == key:
+        if self._last_configured_paths == key and self._pending_memory_paths is None:
             return
         try:
             await self.client.update_namespace(
-                self.container_tag, {"memoryFilesystemPaths": paths}
+                self.namespace, {"memoryFilesystemPaths": paths}
             )
         except Exception as err:
+            response = getattr(err, "response", None)
+            if getattr(response, "status_code", None) == 404:
+                self._pending_memory_paths = list(paths)
+                self._last_configured_paths = key
+                return
             raise eio(f"configure_memory_paths: {err}") from err
+        self._pending_memory_paths = None
         self._last_configured_paths = key
+
+    async def _apply_pending_memory_paths(self) -> None:
+        paths = self._pending_memory_paths
+        if paths is None:
+            return
+        try:
+            await self.client.update_namespace(
+                self.namespace, {"memoryFilesystemPaths": paths}
+            )
+        except Exception:
+            return  # still pending; the next new file tries again
+        if self._pending_memory_paths is paths:
+            self._pending_memory_paths = None
+
+    def _pending_task_type(self, path: str) -> str | None:
+        """Mirror the server: a path ending in ``/`` is a folder prefix, else an exact file."""
+        paths = self._pending_memory_paths
+        if paths is None:
+            return None
+        matches = any(path.startswith(p) if p.endswith("/") else path == p for p in paths)
+        return "memory" if matches else "superrag"

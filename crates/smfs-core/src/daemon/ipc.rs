@@ -13,7 +13,7 @@ use crate::cache::SupermemoryFs;
 /// State the IPC handler reads to answer requests.
 #[allow(missing_debug_implementations)] // SupermemoryFs doesn't implement Debug in full
 pub struct IpcState {
-    pub tag: String,
+    pub namespace: String,
     pub mount_path: String,
     pub fs: Arc<SupermemoryFs>,
     pub started_at: Instant,
@@ -93,7 +93,7 @@ async fn dispatch(req: Request, state: &IpcState) -> Response {
     match req {
         Request::Ping => Response::Pong,
         Request::Status => Response::Status {
-            tag: state.tag.clone(),
+            namespace: state.namespace.clone(),
             mount_path: state.mount_path.clone(),
             pid: std::process::id(),
             uptime_secs: state.started_at.elapsed().as_secs(),

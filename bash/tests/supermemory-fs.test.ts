@@ -20,7 +20,7 @@ function makeFs(opts: { listResp?: unknown; getResp?: unknown } = {}) {
     list,
     documents: { update, get, delete: deleteBulk },
   } as unknown as Supermemory;
-  const volume = new SupermemoryVolume(client, "tag");
+  const volume = new SupermemoryVolume(client, "ns");
   const fs = new SupermemoryFs(volume);
   return { fs, volume, list, get, deleteBulk, add };
 }
@@ -154,12 +154,12 @@ describe("SupermemoryFs write-path branch decisions", () => {
       list,
       documents: { update: vi.fn(), get, delete: vi.fn() },
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     const fs = new SupermemoryFs(volume);
     await fs.appendFile("/new.md", "tail");
     expect(add).toHaveBeenCalledTimes(1);
     expect(add).toHaveBeenCalledWith(
-      "tag",
+      "ns",
       { content: "tail", id: expect.any(String) },
       { additionalBodyParameters: { filepath: "/new.md" } },
     );
@@ -182,7 +182,7 @@ describe("SupermemoryFs reserved file /profile.md", () => {
       documents: { update: vi.fn(), get: vi.fn(), delete: vi.fn() },
       profile,
     } as unknown as Supermemory;
-    const volume = new SupermemoryVolume(client, "tag");
+    const volume = new SupermemoryVolume(client, "ns");
     const fs = new SupermemoryFs(volume);
     return { fs, volume, profile, add };
   }
@@ -289,7 +289,7 @@ describe("SupermemoryFs reserved file /profile.md", () => {
     await fs.writeFile("/memory/profile.md", "user-owned profile");
     expect(add).toHaveBeenCalledTimes(1);
     expect(add).toHaveBeenCalledWith(
-      "tag",
+      "ns",
       { content: "user-owned profile", id: expect.any(String) },
       { additionalBodyParameters: { filepath: "/memory/profile.md" } },
     );

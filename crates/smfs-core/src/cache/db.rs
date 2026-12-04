@@ -91,6 +91,7 @@ impl Db {
 
         db.ensure_root()?;
         db.ensure_config()?;
+        db.push_queue_release_inflight();
 
         Ok(db)
     }
@@ -193,6 +194,59 @@ impl Db {
         );
     }
 
+    /// Clear the dirty watermark only if it still holds the value the push
+    /// worker observed before it read the content it uploaded. A write that
+    /// landed while the upload was in flight keeps the inode dirty, so its
+    /// flush still enqueues and the pull reconciler still leaves it alone.
+    pub(crate) fn clear_dirty_if_unchanged(&self, ino: u64, observed: Option<i64>) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE fs_inode SET dirty_since = NULL WHERE ino = ?1 AND dirty_since IS ?2",
+            rusqlite::params![ino as i64, observed],
+        );
+    }
+
+    /// Whether an upload of this inode's content is queued or in flight.
+    /// Rows the server rejected do not count: nothing is going to send them.
+    pub(crate) fn has_pending_push(&self, ino: u64) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0 AND (content_ino = ?1 OR pending_content_ino = ?1)",
+            [ino as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Whether a create for this inode may already have reached the server
+    /// without its response being recorded.
+    pub(crate) fn create_attempted(&self, ino: u64) -> bool {
+        self.sync_meta_get(&create_attempt_key(ino)).is_some()
+    }
+
+    pub(crate) fn set_create_attempted(&self, ino: u64, attempted: bool) {
+        let key = create_attempt_key(ino);
+        if attempted {
+            self.sync_meta_set(&key, "1");
+        } else {
+            let conn = self.conn.lock();
+            let _ = conn.execute("DELETE FROM sync_meta WHERE key = ?1", [key]);
+        }
+    }
+
+    /// A daemon that died mid-request leaves its rows marked inflight, and
+    /// inflight rows are never claimed again. Only one daemon owns a cache,
+    /// so anything still marked at startup is safe to hand back to the queue.
+    pub(crate) fn push_queue_release_inflight(&self) -> usize {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE push_queue SET inflight_started_at = NULL WHERE inflight_started_at IS NOT NULL",
+            [],
+        )
+        .unwrap_or(0)
+    }
+
     /// Get the dirty watermark for an inode, if any.
     pub(crate) fn get_dirty_since(&self, ino: u64) -> Option<i64> {
         let conn = self.conn.lock();
@@ -279,6 +333,10 @@ impl Db {
     ///   (intermediate write is dropped on the floor).
     /// - Row exists AND inflight → write to the `pending_*` slot (if the
     ///   pending slot is also filled, the newest write wins there too).
+    ///
+    /// A row the server rejected stays parked until the user does something
+    /// new with the path: a write made after the rejection, a delete, or a
+    /// rename. Closing the file without changing it is not such an action.
     pub(crate) fn push_queue_upsert(
         &self,
         filepath: &str,
@@ -298,14 +356,27 @@ impl Db {
         let op_str = op.as_str();
         let content_i64 = content_ino.map(|n| n as i64);
 
-        let inflight_started: Option<i64> = conn
+        let existing: Option<(Option<i64>, bool, i64)> = conn
             .query_row(
-                "SELECT inflight_started_at FROM push_queue WHERE filepath = ?1",
+                "SELECT inflight_started_at, poisoned, updated_at FROM push_queue WHERE filepath = ?1",
                 [filepath],
-                |r| r.get::<_, Option<i64>>(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .ok()
-            .flatten();
+            .ok();
+        let inflight_started = existing.and_then(|(inflight, _, _)| inflight);
+
+        if let (Some((_, true, rejected_at)), Some(ino)) = (existing, content_i64) {
+            let written_since: bool = conn
+                .query_row(
+                    "SELECT COALESCE(dirty_since, 0) > ?2 FROM fs_inode WHERE ino = ?1",
+                    rusqlite::params![ino, rejected_at],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !written_since {
+                return;
+            }
+        }
 
         if inflight_started.is_some() {
             // Inflight; park write in the pending slot. Latest always wins.
@@ -334,6 +405,8 @@ impl Db {
                     remote_id  = COALESCE(excluded.remote_id, push_queue.remote_id),
                     attempt    = 0,
                     last_error = NULL,
+                    poisoned   = 0,
+                    last_status = NULL,
                     updated_at = excluded.updated_at",
                 rusqlite::params![filepath, op_str, content_i64, rename_to, remote_id, now_ms],
             );
@@ -377,6 +450,8 @@ impl Db {
                     remote_id  = COALESCE(?2, remote_id),
                     attempt    = 0,
                     last_error = NULL,
+                    poisoned   = 0,
+                    last_status = NULL,
                     updated_at = ?3
               WHERE filepath = ?4
                 AND op IN ('create','upload_binary')
@@ -605,15 +680,17 @@ impl Db {
         out
     }
 
-    /// Inodes whose server-side processing has not reached `done`. Drives the
-    /// status poller (loop E) and stuck detection.
+    /// Inodes whose server-side processing is still under way. Drives the
+    /// status poller (loop E) and stuck detection. `failed` is as final as
+    /// `done`: such a document only changes again after a new write, and the
+    /// push for that write resets the status, so it is not polled meanwhile.
     pub(crate) fn inodes_awaiting_done(&self) -> Vec<AwaitingDone> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
             "SELECT ino, remote_id, last_status, last_status_at
                FROM fs_remote
               WHERE remote_id IS NOT NULL
-                AND (last_status IS NULL OR last_status != 'done')",
+                AND (last_status IS NULL OR last_status NOT IN ('done', 'failed'))",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -674,6 +751,10 @@ impl Db {
         .map(|n| n as usize)
         .unwrap_or(0)
     }
+}
+
+fn create_attempt_key(ino: u64) -> String {
+    format!("create_attempt:{ino}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

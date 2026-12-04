@@ -1,4 +1,4 @@
-//! `smfs grep` — semantic search across a mounted container.
+//! `smfs grep` — semantic search across a mounted namespace.
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
@@ -90,9 +90,9 @@ pub struct Args {
     /// Directory path to scope the search (optional).
     pub path: Option<String>,
 
-    /// Container tag (auto-detected from .smfs marker if not given).
+    /// Namespace (auto-detected from .smfs marker if not given).
     #[arg(long)]
-    pub tag: Option<String>,
+    pub namespace: Option<String>,
 
     /// Supermemory API key (resolved from stored credentials if omitted).
     #[arg(long)]
@@ -119,19 +119,19 @@ pub async fn run(args: Args) -> Result<()> {
 
     let marker = read_smfs_marker();
 
-    // Resolve container tag + API URL.
-    let (tag, api_url) = if let Some(tag) = &args.tag {
+    // Resolve namespace + API URL.
+    let (namespace, api_url) = if let Some(namespace) = &args.namespace {
         let url = args
             .api_url
             .clone()
             .unwrap_or_else(|| "https://api.supermemory.ai".to_string());
-        (tag.clone(), url)
+        (namespace.clone(), url)
     } else if let Some(ref m) = marker {
         let url = args.api_url.clone().unwrap_or_else(|| m.api_url.clone());
-        (m.tag.clone(), url)
+        (m.namespace.clone(), url)
     } else {
         anyhow::bail!(
-            "No container tag found. Either run from inside a mounted directory or pass --tag."
+            "No namespace found. Either run from inside a mounted directory or pass --namespace."
         );
     };
 
@@ -141,7 +141,7 @@ pub async fn run(args: Args) -> Result<()> {
         .map(std::path::Path::new);
     let key = super::auth::resolve_api_key(args.key.as_deref(), mount_path)?;
 
-    let client = smfs_core::api::ApiClient::new(&api_url, &key, &tag);
+    let client = smfs_core::api::ApiClient::new(&api_url, &key, &namespace);
 
     // Determine filepath prefix from path arg, stripping the mount path if present.
     // Canonicalize the mount path from the marker. If no marker was found from CWD,

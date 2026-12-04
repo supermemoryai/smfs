@@ -1,6 +1,6 @@
 # supermemory-bash
 
-A virtual bash environment for AI agents, backed by your [Supermemory](https://supermemory.ai) container. Files persist across sessions, and a built-in `sgrep` command does semantic search across the entire filesystem.
+A virtual bash environment for AI agents, backed by your [Supermemory](https://supermemory.ai) namespace. Files persist across sessions, and a built-in `sgrep` command does semantic search across the entire filesystem.
 
 ## Contents
 
@@ -42,7 +42,7 @@ async def main():
     r2 = await bash.exec("cat /a.md")
     print(r2.stdout)  # "hello\n"
 
-    # Semantic search across the whole container:
+    # Semantic search across the whole namespace:
     r3 = await bash.exec("sgrep 'authentication tokens'")
     print(r3.stdout)
     # /work/auth.md:OAuth implementation handles token refresh and session management.
@@ -60,8 +60,8 @@ The same string is also exported as the named constant `TOOL_DESCRIPTION` if you
 The agent gets:
 
 - All standard shell commands: `cat`, `ls`, `mkdir`, `rm`, `mv`, `cp`, `grep`, `head`, `tail`, `wc`, `sed`, pipes, redirects.
-- A custom `sgrep` command for semantic search across every file in the container.
-- A read-only `/profile.md` virtual file with memories synthesized from the container's content.
+- A custom `sgrep` command for semantic search across every file in the namespace.
+- A read-only `/profile.md` virtual file with memories synthesized from the namespace's content.
 - Files persist: writes are durable, reads work across sessions.
 
 ### OpenAI
@@ -125,7 +125,7 @@ response = await client.messages.create(
 ```python
 await create_bash(
     api_key="sm-...",
-    namespace="user_42",        # one container per user / project
+    namespace="user_42",        # one namespace per user / project
     base_url=None,                  # API override
     eager_load=True,                # default: True (warm path_index at construction)
     eager_content=True,             # default: True (also warm content cache)
@@ -135,7 +135,7 @@ await create_bash(
 )
 ```
 
-For very large containers (10k+ docs), set `eager_content=False` to skip the content warm and pay HTTP per `cat`. Path resolution stays warm.
+For very large namespaces (10k+ docs), set `eager_content=False` to skip the content warm and pay HTTP per `cat`. Path resolution stays warm.
 
 `cache_ttl_ms` controls how long the in-memory content cache trusts itself. The default (2.5 min) assumes other writers exist (other agent sessions, dashboard uploads, webhooks). Single-writer apps can pass `None` for max speed.
 
@@ -151,9 +151,10 @@ MIT
 
 ## API v5 upgrade
 
-This checkout uses namespace-scoped v5 data routes. Pass `namespace` to
-`create_bash`; the existing positional argument and `container_tag` keyword remain
-accepted, and conflicting values are rejected. Keep the same namespace value
+This checkout uses namespace-scoped v5 data routes. This release is breaking:
+pass `namespace` to `create_bash`, positionally or by keyword; the
+`container_tag` keyword is removed, and `SupermemoryVolume` exposes `namespace`
+instead of `container_tag`. Keep the same namespace value
 and base URL. No data re-import is required. Low-level `SupermemoryClient`
 methods now take the namespace first, separately from request options.
 

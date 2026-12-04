@@ -81,7 +81,6 @@ pub async fn delta_pull(fs: &Arc<SupermemoryFs>) -> anyhow::Result<usize> {
 
 async fn list_page(api: &ApiClient, page: u32) -> anyhow::Result<ListDocumentsResp> {
     api.list_documents_page(&ListDocumentsReq {
-        container_tags: vec![api.container_tag().to_string()],
         filepath: None,
         limit: PAGE_SIZE,
         page,

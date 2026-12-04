@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "supermemoryfs CLI — mount your Supermemory container as a local filesystem"
+description = "supermemoryfs CLI — mount a Supermemory namespace as a local filesystem"
 
 [[bin]]
 name = "smfs"

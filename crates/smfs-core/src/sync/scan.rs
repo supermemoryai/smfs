@@ -46,7 +46,6 @@ async fn deletion_scan_inner(
     loop {
         let resp = api
             .list_documents_page(&ListDocumentsReq {
-                container_tags: vec![api.container_tag().to_string()],
                 filepath: None,
                 limit: PAGE_SIZE,
                 page,
