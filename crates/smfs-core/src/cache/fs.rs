@@ -8,6 +8,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 
 use super::db::{Db, DENTRY_CACHE_MAX, ROOT_INO};
+use super::downloads::{stored_file_key, PendingDownloads};
 use super::file::SqliteFile;
 use super::hydration::{HydrationKey, HydrationScheduler};
 use super::profile::{ProfileFile, PROFILE_INO, PROFILE_NAME};
@@ -36,6 +37,7 @@ pub struct SupermemoryFs {
     profile_file: Option<Arc<ProfileFile>>,
     dentry_cache: Mutex<LruCache<(u64, String), u64>>,
     hydration: Arc<HydrationScheduler>,
+    downloads: PendingDownloads,
 }
 
 impl SupermemoryFs {
@@ -47,6 +49,7 @@ impl SupermemoryFs {
             profile_file: None,
             dentry_cache: Mutex::new(LruCache::new(NonZeroUsize::new(DENTRY_CACHE_MAX).unwrap())),
             hydration: HydrationScheduler::new(),
+            downloads: PendingDownloads::default(),
         }
     }
 
@@ -66,11 +69,16 @@ impl SupermemoryFs {
             profile_file: Some(profile_file),
             dentry_cache: Mutex::new(LruCache::new(NonZeroUsize::new(DENTRY_CACHE_MAX).unwrap())),
             hydration: HydrationScheduler::new(),
+            downloads: PendingDownloads::default(),
         }
     }
 
     pub fn hydration(&self) -> &Arc<HydrationScheduler> {
         &self.hydration
+    }
+
+    pub(crate) fn downloads(&self) -> &PendingDownloads {
+        &self.downloads
     }
 
     pub(crate) async fn hydrate_path(&self, path: &str) -> VfsResult<()> {
@@ -246,11 +254,8 @@ impl SupermemoryFs {
         self.reconcile_document(doc, true)
     }
 
-    /// Reconcile a document the status poller saw reach `done`. Unlike a
-    /// pull, this only ever refreshes an inode that is already mapped to
-    /// the document: it never applies a remote path change (that would undo
-    /// a local rename still waiting in the queue) and never creates a file
-    /// (the answer may be older than a local unlink).
+    /// Reconcile for the status poller: refreshes an already-mapped inode only,
+    /// never applies a path change or creates a file.
     pub(crate) fn reconcile_inflight_document(
         &self,
         doc: &crate::api::Document,
@@ -272,9 +277,6 @@ impl SupermemoryFs {
             return Ok(ReconcileOutcome::Unchanged);
         }
 
-        // A document without a filepath gets a local name derived from its
-        // ID. That name is chosen once: afterwards the file stays wherever
-        // it is, so a later pass never renames it onto another document.
         let local_path;
         let filepath: &str = match (remote_path, mapped_ino) {
             (Some(fp), _) => fp,
@@ -315,19 +317,18 @@ impl SupermemoryFs {
                 }
             }
 
-            // A binary file's bytes are fetched separately from the
-            // document. If the server's stored file is no longer the one
-            // our copy came from, another writer replaced it and the bytes
-            // have to be fetched again. This is decided on the stored file
-            // itself, not on `updatedAt`: the status poller may already
-            // have mirrored that timestamp without ever seeing the file.
-            let raw_replaced = from_pull
-                && is_binary_type
-                && doc.status == "done"
-                && doc
-                    .url
-                    .as_deref()
-                    .is_some_and(|url| self.raw_source_changed(existing_ino, url));
+            // Decided on the stored file, not `updatedAt`: the status poller may have
+            // mirrored that timestamp without ever seeing the file.
+            let replacement = doc.url.as_deref().filter(|url| {
+                from_pull
+                    && is_binary_type
+                    && doc.status == "done"
+                    && self.raw_source_changed(existing_ino, url)
+            });
+            let raw_replaced = replacement.is_some();
+            if let Some(url) = replacement {
+                self.want_raw_bytes(existing_ino, &doc.id, url);
+            }
             let settled = |outcome| {
                 if raw_replaced {
                     ReconcileOutcome::NeedsRehydrate
@@ -355,6 +356,8 @@ impl SupermemoryFs {
                 if !from_pull {
                     return Ok(ReconcileOutcome::DeferredProcessing);
                 }
+                let parent_ino = self.ensure_dirs(dir)?;
+                self.occupant(parent_ino, dir, filename, &doc.id)?;
                 self.apply_rename_to(existing_ino, dir, filename)?;
             }
 
@@ -399,29 +402,7 @@ impl SupermemoryFs {
 
         // If something with this filename already exists (from a prior unmapped
         // pull), attach the remote_id to that inode rather than creating a dup.
-        let existing_ino: Option<i64> = {
-            let conn = self.db.conn.lock();
-            conn.query_row(
-                "SELECT ino FROM fs_dentry WHERE parent_ino = ?1 AND name = ?2",
-                rusqlite::params![parent_ino as i64, filename],
-                |r| r.get(0),
-            )
-            .ok()
-        };
-        // A file already at this path may be the stand-in for a different
-        // document that has no filepath of its own. Move that stand-in to
-        // its disambiguated name so both documents keep a file, instead of
-        // remapping its inode to this document.
-        let existing_ino = match existing_ino {
-            Some(ino) if self.is_synthesized_stand_in(ino as u64, dir, filename, &doc.id) => {
-                self.move_stand_in_aside(ino as u64)?;
-                None
-            }
-            other => other,
-        };
-        if let Some(ino_i64) = existing_ino {
-            let ino = ino_i64 as u64;
-
+        if let Some(ino) = self.occupant(parent_ino, dir, filename, &doc.id)? {
             // Attach remote_id even on skip so the queued push promotes
             // Create→Update instead of POSTing a duplicate.
             if let Some(dirty_since) = self.db.get_dirty_since(ino) {
@@ -449,11 +430,12 @@ impl SupermemoryFs {
         if is_binary_type {
             self.sync_transcription_sibling(doc, filepath);
             self.sync_error_sibling(doc, filepath);
-            if doc.url.is_some() {
+            if let Some(url) = doc.url.as_deref() {
                 let ino = self.create_raw_stub(filepath, &doc.id)?;
                 self.db.set_remote_id(ino, &doc.id);
                 self.db
                     .set_mirrored_state(ino, updated_ms, Some(&doc.status), Some(now_ms()));
+                self.want_raw_bytes(ino, &doc.id, url);
                 return Ok(ReconcileOutcome::NeedsRehydrate);
             }
             return Ok(ReconcileOutcome::DeferredProcessing);
@@ -509,23 +491,16 @@ impl SupermemoryFs {
         Ok(ReconcileOutcome::Created)
     }
 
-    /// Root-level path for a document that has no filepath. Uses the plain
-    /// `<id>.md` name unless something else already sits there.
     fn free_synthesized_path(&self, doc_id: &str) -> String {
         format!("/{}", self.free_synthesized_name(doc_id, 0))
     }
 
-    /// First candidate name for `doc_id`, counting from `first_attempt`,
-    /// that no file at the root holds. Every candidate is checked, the
-    /// hashed ones included: a real file can carry any of these names, and
-    /// handing one out twice would map that file to this document.
     fn free_synthesized_name(&self, doc_id: &str, first_attempt: usize) -> String {
         let conn = self.db.conn.lock();
         let mut attempt = first_attempt;
         loop {
             let name = synthesized_candidate(doc_id, attempt);
-            // `profile.md` at the root is the virtual profile; a real file
-            // under that name could never be opened.
+            // `profile.md` at the root is the virtual profile.
             let taken = name == PROFILE_NAME
                 || conn
                     .query_row(
@@ -541,14 +516,39 @@ impl SupermemoryFs {
         }
     }
 
-    /// True when `ino` is the root-level stand-in file of some *other*
-    /// document that has no filepath, sitting under its plain `<id>.md` name.
+    /// The inode at `dir/filename`. Another document's stand-in found there is
+    /// moved aside first, so its inode is not remapped to `doc_id`.
+    fn occupant(
+        &self,
+        parent_ino: u64,
+        dir: &str,
+        filename: &str,
+        doc_id: &str,
+    ) -> VfsResult<Option<u64>> {
+        let existing: Option<i64> = {
+            let conn = self.db.conn.lock();
+            conn.query_row(
+                "SELECT ino FROM fs_dentry WHERE parent_ino = ?1 AND name = ?2",
+                rusqlite::params![parent_ino as i64, filename],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        match existing {
+            Some(ino) if self.is_synthesized_stand_in(ino as u64, dir, filename, doc_id) => {
+                self.move_stand_in_aside(ino as u64)?;
+                Ok(None)
+            }
+            other => Ok(other.map(|ino| ino as u64)),
+        }
+    }
+
     fn is_synthesized_stand_in(&self, ino: u64, dir: &str, filename: &str, doc_id: &str) -> bool {
         if dir != "/" {
             return false;
         }
         match self.db.get_remote_id(ino) {
-            Some(other) => other != doc_id && filename == synthesized_name(&other, false),
+            Some(other) => other != doc_id && is_synthesized_name(&other, filename),
             None => false,
         }
     }
@@ -557,7 +557,6 @@ impl SupermemoryFs {
         let Some(other) = self.db.get_remote_id(ino) else {
             return Ok(());
         };
-        // Its plain name is the one being given up, so start past it.
         let aside = self.free_synthesized_name(&other, 1);
         self.apply_rename_to(ino, "/", &aside)
     }
@@ -591,8 +590,6 @@ impl SupermemoryFs {
             .pop(&(parent_ino, name.to_string()));
     }
 
-    /// Drop the `.smfs-error.txt` note beside a file once its upload has
-    /// gone through, so a synced file is not left flagged as rejected.
     pub(crate) fn remove_error_sibling(&self, filepath: &str) {
         let Some(pos) = filepath.rfind('/') else {
             return;
@@ -665,8 +662,6 @@ impl SupermemoryFs {
 
     /// If the doc is a non-text type that has extracted content, materialize
     /// a read-only `.<type>-transcription.md` sibling next to the raw file.
-    /// Write the error file for a document whose processing failed, next to
-    /// wherever its file currently is.
     pub(crate) fn write_processing_error(&self, ino: u64, doc: &crate::api::Document) {
         if let Some(filepath) = self.resolve_filepath(ino) {
             self.sync_error_sibling(doc, &filepath);
@@ -738,25 +733,14 @@ impl SupermemoryFs {
         Ok(())
     }
 
-    /// Whether an unacknowledged local edit takes precedence over this
-    /// remote version.
-    ///
-    /// While an upload of the inode is queued or in flight the answer is
-    /// always yes. The remote `updatedAt` moves when the server finishes
-    /// processing our own previous upload, which is later than an edit made
-    /// in the meantime; comparing timestamps alone would let that echo
-    /// overwrite the newer edit, and the queued upload would then send the
-    /// stale content back. Without a pending upload, the newer side wins.
+    /// While an upload is queued or in flight the local edit always wins: the
+    /// remote `updatedAt` also moves when our own previous upload finishes.
     fn local_edit_wins(&self, ino: u64, dirty_since: i64, remote_updated_ms: Option<i64>) -> bool {
         self.db.has_pending_push(ino) || remote_updated_ms.is_some_and(|ms| dirty_since > ms)
     }
 
-    /// Bring a file in line with the server's text.
-    ///
-    /// The server trims leading and trailing whitespace from what it stores.
-    /// A file that already matches apart from that is left byte-for-byte as
-    /// the user wrote it, so a save does not come back with its final
-    /// newline removed.
+    /// The server trims surrounding whitespace; a file that matches apart from
+    /// that is left as the user wrote it.
     fn apply_remote_text(&self, ino: u64, content: &str) -> VfsResult<()> {
         let local = self.db.read_all_content(ino);
         if std::str::from_utf8(&local).is_ok_and(|text| text.trim() == content.trim()) {
@@ -920,53 +904,40 @@ impl SupermemoryFs {
         Ok(ino)
     }
 
-    /// Whether the server's stored file differs from the one this inode's
-    /// bytes were taken from. An inode with no record counts as different,
-    /// so a copy fetched before sources were tracked is checked once.
-    fn raw_source_changed(&self, ino: u64, url: &str) -> bool {
+    pub(crate) fn raw_source_changed(&self, ino: u64, url: &str) -> bool {
         self.db.sync_meta_get(&raw_source_key(ino)).as_deref() != Some(stored_file_key(url))
     }
 
-    /// Remember which stored file this inode's bytes match.
     pub(crate) fn record_raw_source(&self, ino: u64, url: &str) {
         self.db
             .sync_meta_set(&raw_source_key(ino), stored_file_key(url));
     }
 
-    /// Put freshly downloaded bytes into a binary file. `observed_dirty` is
-    /// the inode's dirty watermark from before the download started: if it
-    /// has moved, the user wrote to the file meanwhile and that edit is
-    /// kept. Returns whether the download was accepted as the file's
-    /// current content.
-    pub fn rehydrate_raw_bytes(
-        &self,
-        ino: u64,
-        bytes: &[u8],
-        observed_dirty: Option<i64>,
-    ) -> VfsResult<bool> {
-        if self.db.get_dirty_since(ino) != observed_dirty {
-            return Ok(false);
-        }
-        // Already what we hold (our own upload coming back, or a first
-        // check of an older copy): leave the file and its mtime alone.
-        if self.db.read_all_content(ino) == bytes {
-            return Ok(true);
-        }
+    fn want_raw_bytes(&self, ino: u64, doc_id: &str, url: &str) {
+        self.downloads
+            .want(ino, doc_id, url, self.db.get_dirty_since(ino));
+    }
 
+    /// Returns false, keeping the file, if `url` is no longer the download
+    /// wanted for it or it was edited since that was decided.
+    pub(crate) fn rehydrate_raw_bytes(&self, ino: u64, bytes: &[u8], url: &str) -> VfsResult<bool> {
+        let unchanged = self.db.read_all_content(ino) == bytes;
         let chunk_size = self.db.chunk_size;
         let size = bytes.len() as i64;
         let now = Timestamp::now();
 
         let conn = self.db.conn.lock();
-        let unchanged: bool = conn
-            .query_row(
-                "SELECT dirty_since IS ?2 FROM fs_inode WHERE ino = ?1",
-                rusqlite::params![ino as i64, observed_dirty],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !unchanged {
-            return Ok(false);
+        let dirty_since = conn.query_row(
+            "SELECT dirty_since FROM fs_inode WHERE ino = ?1",
+            [ino as i64],
+            |row| row.get::<_, Option<i64>>(0),
+        );
+        match dirty_since {
+            Ok(dirty_since) if self.downloads.still_wants(ino, url, dirty_since) => {}
+            _ => return Ok(false),
+        }
+        if unchanged {
+            return Ok(true);
         }
         conn.execute("DELETE FROM fs_data WHERE ino = ?1", [ino as i64])
             .map_err(sql_err)?;
@@ -1205,13 +1176,8 @@ fn validate_name(name: &str) -> VfsResult<()> {
     Ok(())
 }
 
-/// Local filename for a document the server holds without a filepath.
-///
-/// The public ID is caller-chosen under API v5, so it can contain path
-/// separators, be `..`, exceed a filename, or equal a real file's name.
-/// IDs that are already safe keep the familiar `<id>.md`; anything else,
-/// and any name that has to be told apart from an existing file, gets a
-/// short stable hash of the full ID.
+/// Local filename for a document without a filepath. v5 IDs are caller-chosen,
+/// so unsafe or clashing ones get a short stable hash instead of `<id>.md`.
 fn synthesized_name(doc_id: &str, disambiguate: bool) -> String {
     const MAX_STEM_BYTES: usize = 180;
     let mut stem = String::with_capacity(doc_id.len());
@@ -1244,16 +1210,6 @@ fn raw_source_key(ino: u64) -> String {
     format!("raw_source:{ino}")
 }
 
-/// The stored file a download URL points at, without its signature. The
-/// server gives every upload a new storage key and signs the URL afresh on
-/// each listing, so the part before the query changes exactly when the
-/// file's bytes are replaced.
-fn stored_file_key(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
-}
-
-/// Names tried in order for a document without a filepath: the plain
-/// `<id>.md`, then the hashed form, then the hashed form with a counter.
 fn synthesized_candidate(doc_id: &str, attempt: usize) -> String {
     match attempt {
         0 => synthesized_name(doc_id, false),
@@ -1264,6 +1220,21 @@ fn synthesized_candidate(doc_id: &str, attempt: usize) -> String {
             format!("{stem}-{n}.md")
         }
     }
+}
+
+fn is_synthesized_name(doc_id: &str, name: &str) -> bool {
+    if name == synthesized_name(doc_id, false) {
+        return true;
+    }
+    let hashed = synthesized_name(doc_id, true);
+    if name == hashed {
+        return true;
+    }
+    let stem = hashed.strip_suffix(".md").unwrap_or(&hashed);
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|counter| !counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn sql_err(e: rusqlite::Error) -> VfsError {
@@ -1412,8 +1383,6 @@ impl FileSystem for SupermemoryFs {
                 .await?
                 .map(|current| current.size)
                 .ok_or(VfsError::NotFound)?;
-            // A size that does not change is not an edit; skipping it keeps
-            // a no-op SETATTR from marking the file dirty and re-uploading.
             if new_size != current_size {
                 let file = SqliteFile {
                     db: self.db.clone(),
@@ -1422,8 +1391,7 @@ impl FileSystem for SupermemoryFs {
                     filepath: self.resolve_filepath(ino),
                 };
                 file.truncate(new_size).await?;
-                // Truncation arrives as SETATTR with no write or close
-                // behind it, so nothing else would enqueue the upload.
+                // Truncation arrives as SETATTR alone, so nothing else enqueues the upload.
                 file.flush().await?;
             }
         }
@@ -1828,8 +1796,7 @@ impl FileSystem for SupermemoryFs {
             return Err(VfsError::IsADirectory);
         }
 
-        // Read before the transaction below drops the mapping, so the
-        // delete is sent for this exact document rather than by path.
+        // Read before the transaction drops the mapping, so the delete goes by ID.
         let remote_id: Option<String> = conn
             .query_row(
                 "SELECT remote_id FROM fs_remote WHERE ino = ?1",
@@ -2306,11 +2273,8 @@ impl FileSystem for SupermemoryFs {
                         }
                     }
                     let remote_id = self.db.get_remote_id(src_ino as u64);
-                    // This row takes the place of whatever was queued for
-                    // the old path. If that was an upload of an edit the
-                    // server has not seen, the rename has to keep hold of
-                    // the inode: the worker uploads it once the rename is
-                    // through. Without it the edit would never be sent.
+                    // An unsent edit was queued for the old path: keep the inode on this
+                    // row so the worker uploads it after the rename.
                     let unsent = self
                         .db
                         .get_dirty_since(src_ino as u64)

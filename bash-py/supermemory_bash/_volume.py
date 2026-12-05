@@ -13,9 +13,7 @@ from ._path_index import PathIndex
 from ._session_cache import DocStatus, SessionCache
 from ._validation import ValidationCtx, assert_writable
 
-# Minimum similarity for sgrep results. This is the cutoff the v4 search route
-# applied by default; v5 defaults to 0.3, which would return noticeably weaker
-# matches for the same query than before the migration.
+# v4's default cutoff; v5 would default to 0.3.
 SEARCH_THRESHOLD = 0.6
 
 
@@ -124,7 +122,6 @@ class SupermemoryVolume:
         self.cache = cache or SessionCache(ttl_ms=cache_ttl_ms)
         self._all_paths_cache: tuple[list[str], float] | None = None
         self._last_configured_paths: str | None = None
-        # Memory paths the namespace could not take yet; see configure_memory_paths.
         self._pending_memory_paths: list[str] | None = None
 
     async def _iter_container(
@@ -202,11 +199,7 @@ class SupermemoryVolume:
                     server_status = resp.get("status", "unknown")
                     created = True
                 except Exception as err:
-                    # The path index only holds files this session has seen.
-                    # A conflict on create means the server already has a
-                    # document at this path (one made before the session, or
-                    # by another writer), so this write is an overwrite of
-                    # that document.
+                    # 409 on create: a document already exists at this path, so overwrite it.
                     response = getattr(err, "response", None)
                     if getattr(response, "status_code", None) != 409:
                         raise
@@ -278,7 +271,7 @@ class SupermemoryVolume:
             return None
 
         status = _normalize_status(m.get("status", "unknown"))
-        # A document still being processed has no published text yet (null).
+        # content is null while a document is still processing; not cached.
         published = m.get("content")
         raw_content: str = published if isinstance(published, str) else ""
         content = raw_content
@@ -299,7 +292,6 @@ class SupermemoryVolume:
 
         if m.get("id"):
             self.path_index.insert(path, m["id"])
-        # It reads as empty for now, but that is not cached, so the next read asks again.
         if isinstance(published, str) or status == "failed":
             self.cache.set(path, content, status)
         return DocResult(id=m["id"], content=content, status=status, error_reason=error_reason)
@@ -372,13 +364,8 @@ class SupermemoryVolume:
             fp = m.get("filepath")
             if isinstance(fp, str) and fp.startswith(prefix):
                 matches.append((m["id"], fp))
-        if not matches:
-            self._evict_synthetic_under(prefix)
-            return RemoveByPrefixResult()
-
         deleted = 0
         errors: list[Exception] = []
-        # Tracked by ID rather than parsed back out of the messages: IDs may contain colons.
         failed_ids: set[str] = set()
         for i in range(0, len(matches), 100):
             batch = matches[i : i + 100]
@@ -395,10 +382,12 @@ class SupermemoryVolume:
                     failed_ids.add(item[0])
                     errors.append(Exception(f"{item[0]}: {err}"))
 
-        for doc_id, fp in matches:
-            if doc_id not in failed_ids:
-                self.path_index.remove(fp)
-                self.cache.delete(fp)
+        # The listing was complete, so anything else held under the prefix is gone too.
+        failed = {fp for doc_id, fp in matches if doc_id in failed_ids}
+        for path in [fp for _, fp in matches] + list(self.path_index.paths()):
+            if path.startswith(prefix) and path not in failed:
+                self.path_index.remove(path)
+                self.cache.delete(path)
         if not errors:
             self._evict_synthetic_under(prefix)
         return RemoveByPrefixResult(deleted=deleted, errors=errors)
@@ -674,13 +663,7 @@ class SupermemoryVolume:
         return SearchResp(results=out)
 
     async def configure_memory_paths(self, paths: list[str]) -> None:
-        """Set which paths in this namespace produce memories.
-
-        A namespace only exists once it holds a document, and the settings
-        endpoint does not create one. On a brand-new namespace the paths are
-        held back: new files carry an explicit ``taskType`` derived from them,
-        and the first successful write stores them.
-        """
+        """Set which paths produce memories; held back until the namespace exists."""
         key = json.dumps(paths)
         if self._last_configured_paths == key and self._pending_memory_paths is None:
             return
@@ -707,7 +690,7 @@ class SupermemoryVolume:
                 self.namespace, {"memoryFilesystemPaths": paths}
             )
         except Exception:
-            return  # still pending; the next new file tries again
+            return
         if self._pending_memory_paths is paths:
             self._pending_memory_paths = None
 

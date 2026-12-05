@@ -26,9 +26,7 @@ function documentWithPath(doc: WireDocument): MemoryWithPath {
   };
 }
 
-// Minimum similarity for sgrep results. This is the cutoff the v4 search route
-// applied by default; v5 defaults to 0.3, which would return noticeably weaker
-// matches for the same query than before the migration.
+// v4's default cutoff; v5 would default to 0.3.
 const SEARCH_THRESHOLD = 0.6;
 
 function normalizeStatus(s: string): DocStatus {
@@ -108,7 +106,6 @@ export class SupermemoryVolume {
   readonly cache: SessionCache;
   private allPathsCache: { paths: string[]; at: number } | null = null;
   private lastConfiguredPaths: string | null = null;
-  // Memory paths the namespace could not take yet; see configureMemoryPaths.
   private pendingMemoryPaths: string[] | null = null;
   private static readonly ALL_PATHS_TTL_MS = 60_000;
   private static readonly ALL_PATHS_HARD_CAP = 5000;
@@ -128,8 +125,6 @@ export class SupermemoryVolume {
       {
         page: params.page as number,
         limit: params.limit as number,
-        // Memory counts are never shown here; leaving the default on makes the
-        // server run a count query for every page.
         include: { content: params.includeContent === true, memoryCount: false },
       },
       {
@@ -218,10 +213,7 @@ export class SupermemoryVolume {
           serverStatus = resp.status;
           created = true;
         } catch (err) {
-          // The path index only holds files this session has seen. A
-          // conflict on create means the server already has a document at
-          // this path (one made before the session, or by another writer),
-          // so this write is an overwrite of that document.
+          // 409 on create: a document already exists at this path, so overwrite it.
           if ((err as { statusCode?: number }).statusCode !== 409) throw err;
           existing = await this.lookupDocId(path);
           if (!existing) throw err;
@@ -297,8 +289,7 @@ export class SupermemoryVolume {
     }
 
     if (m.id) this.pathIndex.insert(path, m.id);
-    // A document still being processed has no published text yet (null). It
-    // reads as empty for now, but that is not cached, so the next read asks again.
+    // content is null while a document is still processing; not cached.
     if (typeof m.content === "string" || status === "failed") {
       this.cache.set(path, content, status);
     }
@@ -349,7 +340,6 @@ export class SupermemoryVolume {
 
   private async removeByPrefixViaList(prefix: string): Promise<RemoveByPrefixResult> {
     const matches: Array<{ id: string; filepath: string }> = [];
-    // An empty prefix means the whole namespace; otherwise let the server narrow the listing.
     for await (const m of this.iterContainer({
       ...(prefix === "" ? {} : { filepath: prefix }),
       includeContent: false,
@@ -358,13 +348,8 @@ export class SupermemoryVolume {
         matches.push({ id: m.id, filepath: m.filepath });
       }
     }
-    if (matches.length === 0) {
-      this.evictSyntheticUnder(prefix);
-      return { deleted: 0, errors: [] };
-    }
     let deleted = 0;
     const errors: Error[] = [];
-    // Tracked by ID rather than parsed back out of the messages: IDs may contain colons.
     const failedIds = new Set<string>();
     for (let i = 0; i < matches.length; i += 100) {
       const batch = matches.slice(i, i + 100);
@@ -385,10 +370,12 @@ export class SupermemoryVolume {
         }
       }
     }
-    for (const m of matches) {
-      if (!failedIds.has(m.id)) {
-        this.pathIndex.remove(m.filepath);
-        this.cache.delete(m.filepath);
+    // The listing was complete, so anything else held under the prefix is gone too.
+    const failed = new Set(matches.filter((m) => failedIds.has(m.id)).map((m) => m.filepath));
+    for (const path of [...matches.map((m) => m.filepath), ...this.pathIndex.paths()]) {
+      if (path.startsWith(prefix) && !failed.has(path)) {
+        this.pathIndex.remove(path);
+        this.cache.delete(path);
       }
     }
     if (errors.length === 0) this.evictSyntheticUnder(prefix);
@@ -683,14 +670,7 @@ export class SupermemoryVolume {
     return path === SupermemoryVolume.PROFILE_PATH;
   }
 
-  /**
-   * Set which paths in this namespace produce memories.
-   *
-   * A namespace only exists once it holds a document, and the settings
-   * endpoint does not create one. On a brand-new namespace the paths are held
-   * back: new files carry an explicit `taskType` derived from them, and the
-   * first successful write stores them.
-   */
+  /** Set which paths produce memories; held back until the namespace exists. */
   async configureMemoryPaths(paths: string[]): Promise<void> {
     const key = JSON.stringify(paths);
     if (this.lastConfiguredPaths === key && this.pendingMemoryPaths === null) return;

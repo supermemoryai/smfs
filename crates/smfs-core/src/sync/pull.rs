@@ -6,15 +6,24 @@
 //! handles creation, rename, content rewrite, and dirty-priority skipping.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
 
 use crate::api::{ApiClient, Document, ListDocumentsReq, ListDocumentsResp};
+use crate::cache::downloads::{stored_file_key, PendingDownload};
 use crate::cache::ReconcileOutcome;
 use crate::cache::SupermemoryFs;
 
 const PAGE_SIZE: u32 = 100;
 const SYNC_META_LAST_SEEN: &str = "last_seen_updated_at";
-/// Per-file cap on R2 rehydration fetch (larger files stay 0-byte stubs).
-const REHYDRATE_SIZE_CAP: u64 = 20 * 1024 * 1024;
+const DOWNLOAD_SIZE_CAP: u64 = crate::cache::MAX_FILE_SIZE;
+/// Bigger or slower downloads are left to the download worker.
+const INLINE_DOWNLOAD_CAP: u64 = 20 * 1024 * 1024;
+const INLINE_DOWNLOAD_BUDGET: Duration = Duration::from_secs(15);
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_WORKER_TICK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
 pub struct PullProgress {
@@ -55,7 +64,7 @@ pub async fn delta_pull(fs: &Arc<SupermemoryFs>) -> anyhow::Result<usize> {
             }
             let outcome = fs.reconcile_one(doc);
             if matches!(outcome, Ok(ReconcileOutcome::NeedsRehydrate)) {
-                rehydrate_if_possible(fs, doc).await;
+                download_if_small(fs, doc).await;
             }
             reconciled += 1;
             if doc.updated_at > newest_seen {
@@ -128,7 +137,7 @@ async fn full_pull_inner(
         for doc in &resp.memories {
             let outcome = fs.reconcile_one(doc);
             if matches!(outcome, Ok(ReconcileOutcome::NeedsRehydrate)) {
-                rehydrate_if_possible(fs, doc).await;
+                download_if_small(fs, doc).await;
             }
             reconciled += 1;
             if doc.updated_at > newest_seen {
@@ -156,66 +165,210 @@ async fn full_pull_inner(
     Ok(reconciled)
 }
 
-async fn rehydrate_if_possible(fs: &Arc<SupermemoryFs>, doc: &Document) {
-    let Some(url) = doc.url.as_deref() else {
+async fn download_if_small(fs: &Arc<SupermemoryFs>, doc: &Document) {
+    if let Some(ino) = fs.ino_for_remote_id(&doc.id) {
+        // On timeout the attempt is dropped and the worker takes over.
+        let attempt = attempt_download(fs, ino, INLINE_DOWNLOAD_CAP);
+        let _ = tokio::time::timeout(INLINE_DOWNLOAD_BUDGET, attempt).await;
+    }
+}
+
+pub async fn run_download_worker(fs: Arc<SupermemoryFs>, mut shutdown: watch::Receiver<bool>) {
+    if fs.api().is_none() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { return; }
+            }
+            _ = fs.downloads().woken() => {}
+            _ = tokio::time::sleep(DOWNLOAD_WORKER_TICK) => {}
+        }
+        tokio::select! {
+            _ = download_all_due(&fs) => {}
+            _ = stopped(&mut shutdown) => return,
+        }
+    }
+}
+
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn download_all_due(fs: &Arc<SupermemoryFs>) {
+    while let Some(want) = fs.downloads().claim_due() {
+        run_download(fs, want, DOWNLOAD_SIZE_CAP).await;
+    }
+}
+
+async fn attempt_download(fs: &Arc<SupermemoryFs>, ino: u64, limit: u64) {
+    if let Some(want) = fs.downloads().claim(ino) {
+        run_download(fs, want, limit).await;
+    }
+}
+
+enum Fetched {
+    Stored,
+    Superseded,
+    TooLarge,
+    Failed { link_refused: bool },
+}
+
+/// Releases the claim if the attempt is dropped midway.
+struct Claim<'a> {
+    fs: &'a SupermemoryFs,
+    ino: u64,
+    resolved: bool,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.fs.downloads().release(self.ino);
+        }
+    }
+}
+
+async fn run_download(fs: &Arc<SupermemoryFs>, want: PendingDownload, limit: u64) {
+    let downloads = fs.downloads();
+    let mut claim = Claim {
+        fs,
+        ino: want.ino,
+        resolved: false,
+    };
+    if fs.ino_for_remote_id(&want.doc_id) != Some(want.ino) {
+        claim.resolved = true;
+        downloads.settle(&want);
+        return;
+    }
+    let fetched = fetch_into_file(fs, &want, limit).await;
+    claim.resolved = true;
+    match fetched {
+        Fetched::Stored | Fetched::Superseded => downloads.settle(&want),
+        Fetched::TooLarge if limit < DOWNLOAD_SIZE_CAP => downloads.release(want.ino),
+        Fetched::TooLarge => {
+            tracing::info!(
+                file = stored_file_key(&want.url),
+                cap = DOWNLOAD_SIZE_CAP,
+                "download: file is larger than the mount holds; left as it is"
+            );
+            downloads.settle(&want);
+        }
+        Fetched::Failed { link_refused } => {
+            downloads.defer(want.ino);
+            if link_refused {
+                refresh_link(fs, &want).await;
+            }
+        }
+    }
+}
+
+/// Only list pages carry a link, so this needs the document's path.
+async fn refresh_link(fs: &Arc<SupermemoryFs>, want: &PendingDownload) {
+    let Some(api) = fs.api() else {
         return;
     };
-    let Some(ino) = fs.ino_for_remote_id(&doc.id) else {
-        tracing::warn!(doc_id = %doc.id, "rehydrate: stub inode not found");
+    let Some(filepath) = fs.resolve_filepath(want.ino) else {
         return;
     };
-    // A write that lands while the download is running must survive it.
-    let dirty_before = fs.dirty_since_of(ino);
+    let req = ListDocumentsReq {
+        filepath: Some(filepath),
+        limit: 10,
+        page: 1,
+        include_content: Some(false),
+        sort: None,
+        order: None,
+    };
+    match api.list_documents_page(&req).await {
+        Ok(resp) => {
+            let url = resp
+                .memories
+                .iter()
+                .find(|doc| doc.id == want.doc_id)
+                .and_then(|doc| doc.url.as_deref());
+            match url {
+                Some(url) => fs.downloads().relink(want.ino, url),
+                // Nothing to refresh it from (a document without a path, or one
+                // that is gone); the next mount's full pull asks again.
+                None => fs.downloads().settle(want),
+            }
+        }
+        Err(error) => {
+            tracing::debug!(doc_id = %want.doc_id, error = %error, "download: could not get a fresh link");
+        }
+    }
+}
+
+async fn fetch_into_file(fs: &Arc<SupermemoryFs>, want: &PendingDownload, limit: u64) -> Fetched {
+    let failed = Fetched::Failed {
+        link_refused: false,
+    };
+    // Logged without its query string, which holds the link's signature.
+    let file = stored_file_key(&want.url);
 
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_STALL_TIMEOUT)
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "rehydrate: http client build failed");
-            return;
+            tracing::warn!(error = %e, "download: http client build failed");
+            return failed;
         }
     };
-    let resp = match client.get(url).send().await {
+    let mut resp = match client.get(&want.url).send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(url, error = %e, "rehydrate: GET failed");
-            return;
+            tracing::warn!(file, error = %e.without_url(), "download: GET failed");
+            return failed;
         }
     };
-    if !resp.status().is_success() {
-        tracing::warn!(url, status = %resp.status(), "rehydrate: GET non-2xx");
-        return;
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::warn!(file, status = %status, "download: GET non-2xx");
+        return Fetched::Failed {
+            link_refused: status.is_client_error(),
+        };
     }
-    if let Some(len) = resp.content_length() {
-        if len > REHYDRATE_SIZE_CAP {
-            tracing::info!(
-                url,
-                size = len,
-                cap = REHYDRATE_SIZE_CAP,
-                "rehydrate: skipping oversized file; stub remains 0 bytes"
-            );
-            return;
+    if resp.content_length().is_some_and(|len| len > limit) {
+        return Fetched::TooLarge;
+    }
+    // Content-Length may be missing, so the limit is checked on the body too.
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if (bytes.len() + chunk.len()) as u64 > limit {
+                    return Fetched::TooLarge;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(file, error = %e.without_url(), "download: body read failed");
+                return failed;
+            }
         }
     }
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(url, error = %e, "rehydrate: body read failed");
-            return;
-        }
-    };
-    match fs.rehydrate_raw_bytes(ino, &bytes, dirty_before) {
+    match fs.rehydrate_raw_bytes(want.ino, &bytes, &want.url) {
         Ok(true) => {
-            fs.record_raw_source(ino, url);
-            tracing::info!(url, bytes = bytes.len(), "rehydrated raw file");
+            fs.record_raw_source(want.ino, &want.url);
+            tracing::info!(file, bytes = bytes.len(), "download: stored raw file");
+            Fetched::Stored
         }
         Ok(false) => {
-            tracing::info!(doc_id = %doc.id, "rehydrate: file was edited locally meanwhile; keeping the edit");
+            tracing::info!(doc_id = %want.doc_id, "download: file changed locally meanwhile; keeping it");
+            Fetched::Superseded
         }
         Err(e) => {
-            tracing::warn!(url, error = %e, "rehydrate: local write failed");
+            tracing::warn!(file, error = %e, "download: local write failed");
+            failed
         }
     }
 }

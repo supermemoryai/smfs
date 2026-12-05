@@ -93,7 +93,7 @@ pub struct Args {
     pub no_import: bool,
 }
 
-pub async fn run(args: Args) -> Result<()> {
+pub async fn run(mut args: Args) -> Result<()> {
     use smfs_core::mount::MountBackend;
 
     // 1. Parse backend (or use OS default).
@@ -102,17 +102,10 @@ pub async fn run(args: Args) -> Result<()> {
         None => MountBackend::default(),
     };
 
-    let (namespace, mount_path) = resolve_namespace_and_path(&args.namespace, args.path)?;
+    let (namespace, mount_path) = resolve_namespace_and_path(&args.namespace, args.path.take())?;
 
     let api_key = super::auth::resolve_api_key(args.key.as_deref(), Some(&mount_path))?;
-    let api_url_str = args
-        .api_url
-        .clone()
-        .or_else(|| {
-            smfs_core::config::credentials::load_project(&mount_path).and_then(|c| c.api_url)
-        })
-        .or_else(|| smfs_core::config::credentials::load_global().and_then(|c| c.api_url))
-        .unwrap_or_else(|| "https://api.supermemory.ai".to_string());
+    let api_url_str = super::auth::resolve_api_url(args.api_url.as_deref(), Some(&mount_path));
 
     // Auto-save project credentials if --key was explicit.
     if args.key.is_some() {
@@ -176,40 +169,15 @@ pub async fn run(args: Args) -> Result<()> {
     let log_file_err = log_file.try_clone()?;
 
     let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon-inner")
-        .arg("--namespace")
-        .arg(&namespace)
-        .arg("--mount")
-        .arg(&mount_path)
-        .arg("--key")
-        .arg(&api_key)
-        .arg("--api-url")
-        .arg(&api_url_str);
-    if let Some(b) = &args.backend {
-        cmd.arg("--backend").arg(b);
-    }
-    if let Some(m) = &args.memory_paths {
-        cmd.arg("--memory-paths").arg(m);
-    }
-    if args.ephemeral {
-        cmd.arg("--ephemeral");
-    }
-    if args.clean {
-        cmd.arg("--clean");
-    }
-    cmd.arg("--sync-interval")
-        .arg(args.sync_interval.to_string());
-    cmd.arg("--deletion-scan-interval")
-        .arg(args.deletion_scan_interval.to_string());
-    if args.no_sync {
-        cmd.arg("--no-sync");
-    }
-    if !import_existing {
-        cmd.arg("--no-import");
-    }
-    cmd.arg("--drain-timeout")
-        .arg(args.drain_timeout.to_string());
+    let mut cmd = daemon_command(
+        &exe,
+        &namespace,
+        &mount_path,
+        &api_key,
+        &api_url_str,
+        &args,
+        import_existing,
+    );
     cmd.stdin(std::process::Stdio::null())
         .stdout(log_file)
         .stderr(log_file_err);
@@ -294,6 +262,54 @@ pub async fn run(args: Args) -> Result<()> {
     install_hint_best_effort(&namespace, &mount_path, args.no_inject_hint);
 
     Ok(())
+}
+
+pub(crate) const API_KEY_ENV: &str = "SUPERMEMORY_API_KEY";
+
+/// The key goes in the environment: a command line is readable by every user.
+fn daemon_command(
+    exe: &std::path::Path,
+    namespace: &str,
+    mount_path: &std::path::Path,
+    api_key: &str,
+    api_url: &str,
+    args: &Args,
+    import_existing: bool,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(API_KEY_ENV, api_key);
+    cmd.arg("daemon-inner")
+        .arg("--namespace")
+        .arg(namespace)
+        .arg("--mount")
+        .arg(mount_path)
+        .arg("--api-url")
+        .arg(api_url);
+    if let Some(b) = &args.backend {
+        cmd.arg("--backend").arg(b);
+    }
+    if let Some(m) = &args.memory_paths {
+        cmd.arg("--memory-paths").arg(m);
+    }
+    if args.ephemeral {
+        cmd.arg("--ephemeral");
+    }
+    if args.clean {
+        cmd.arg("--clean");
+    }
+    cmd.arg("--sync-interval")
+        .arg(args.sync_interval.to_string());
+    cmd.arg("--deletion-scan-interval")
+        .arg(args.deletion_scan_interval.to_string());
+    if args.no_sync {
+        cmd.arg("--no-sync");
+    }
+    if !import_existing {
+        cmd.arg("--no-import");
+    }
+    cmd.arg("--drain-timeout")
+        .arg(args.drain_timeout.to_string());
+    cmd
 }
 
 #[derive(Debug)]

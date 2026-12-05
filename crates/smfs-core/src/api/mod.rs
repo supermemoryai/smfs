@@ -14,9 +14,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// Minimum similarity for `smfs grep` results. This is the cutoff the v4
-/// search route applied by default; v5 defaults to 0.3, which would return
-/// noticeably weaker matches for the same query than before the migration.
+/// v4's default cutoff for `smfs grep`; v5 would default to 0.3.
 const SEARCH_THRESHOLD: f64 = 0.6;
 
 const MAX_RETRIES: u32 = 5;
@@ -30,8 +28,6 @@ pub struct ApiClient {
     document_ids: parking_lot::RwLock<std::collections::HashMap<String, String>>,
     cached_ids: parking_lot::RwLock<Result<Vec<String>, String>>,
     document_ids_ready: tokio::sync::OnceCell<()>,
-    /// Memory paths the namespace could not take yet because it does not
-    /// exist until its first document is written. See `update_memory_paths`.
     pending_memory_paths: parking_lot::Mutex<Option<Vec<String>>>,
     memory_paths_sending: std::sync::atomic::AtomicBool,
     /// User ID owning the API key (from `GET /session`). Stamped into
@@ -214,7 +210,15 @@ impl ApiClient {
         Ok(response)
     }
 
-    async fn read_document_page(
+    pub(crate) fn document_ids_ready(&self) -> bool {
+        self.document_ids_ready.initialized()
+    }
+
+    pub(crate) fn mark_document_ids_ready(&self) {
+        let _ = self.document_ids_ready.set(());
+    }
+
+    pub(crate) async fn read_document_page(
         &self,
         body: &ListDocumentsReq,
     ) -> Result<ListDocumentsResp, ApiError> {
@@ -229,8 +233,6 @@ impl ApiClient {
                     .post(self.url(&self.namespace_path("/list/documents"))),
             )
             .query(&query);
-        // The mount never shows memory counts; leaving the default on makes
-        // the server run a count query for every page.
         let mut payload = serde_json::json!({
             "include": {
                 "content": body.include_content.unwrap_or(false),
@@ -322,9 +324,7 @@ impl ApiClient {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// Fetch one document by ID. The single-document response carries no
-    /// file URL; only list pages do, and that is where binary rehydration
-    /// reads it from.
+    /// Fetch one document by ID. Unlike list pages, the response carries no file URL.
     pub async fn get_document(&self, id: &str) -> Result<Document, ApiError> {
         let mut doc: Document = self
             .get(&self.namespace_path(&format!("/document/{}", encode_segment(id))))
@@ -336,8 +336,7 @@ impl ApiClient {
         Ok(doc)
     }
 
-    /// Current state of each requested document, keyed by the ID that was
-    /// asked for. `None` means the server no longer has that document.
+    /// Keyed by requested ID; `None` means the server no longer has the document.
     pub async fn get_document_states(
         &self,
         ids: &[&str],
@@ -396,8 +395,6 @@ impl ApiClient {
             }
             Err(ApiError::Conflict(conflict)) if id.is_some() => {
                 let id = id.expect("guarded above");
-                // The path is taken. That is only ours to resolve when the
-                // document holding it is the one this ID created.
                 let existing = match self.get_document(id).await {
                     Ok(existing) => existing,
                     Err(ApiError::NotFound) => return Err(ApiError::Conflict(conflict)),
@@ -433,8 +430,7 @@ impl ApiClient {
         }
     }
 
-    /// Upload a new binary file. Binary uploads rely on persistent
-    /// push-queue retries after transient failures.
+    /// Binary uploads rely on persistent push-queue retries after transient failures.
     pub async fn create_document_multipart(
         &self,
         bytes: &[u8],
@@ -456,13 +452,8 @@ impl ApiClient {
         Ok(created)
     }
 
-    /// Upload a new version of the file behind an existing document.
-    ///
-    /// This is a PATCH on purpose. A POST to the same route replaces the
-    /// whole document, including metadata other callers attached to it, and
-    /// the mount only sends its own stamp. PATCH swaps the file and merges
-    /// the metadata. (The create route cannot be used at all: the path is
-    /// already taken by the document being updated.)
+    /// Upload a new version of an existing document's file. PATCH on purpose:
+    /// POST replaces the whole document, including metadata others attached.
     pub async fn update_document_multipart(
         &self,
         id: &str,
@@ -538,9 +529,7 @@ impl ApiClient {
         }
 
         let body = resp.text().await.unwrap_or_default();
-        // Same meaning as on the JSON routes: the namespace is busy (a merge
-        // is running) or the path is momentarily held by another document.
-        // Both clear on their own, so the push queue retries.
+        // 409: namespace busy or path momentarily held. Both clear, so the queue retries.
         if status == reqwest::StatusCode::CONFLICT {
             return Err(ApiError::Conflict(body));
         }
@@ -597,13 +586,8 @@ impl ApiClient {
         m
     }
 
-    /// Set which paths in this namespace produce memories.
-    ///
-    /// A namespace only comes into existence with its first document, and
-    /// the settings endpoint does not create one, so on a brand-new
-    /// namespace this returns `Ok(false)` and holds the paths back. Until
-    /// they are stored, creates carry an explicit `taskType` derived from
-    /// them, and the first successful create sends them again.
+    /// Set which paths produce memories. Returns `Ok(false)` on a namespace that
+    /// does not exist yet; the paths are sent again after the first create.
     pub async fn update_memory_paths(&self, paths: Vec<String>) -> Result<bool, ApiError> {
         match self.send_memory_paths(&paths).await {
             Ok(()) => {
@@ -630,9 +614,6 @@ impl ApiClient {
         let Some(paths) = self.pending_memory_paths.lock().clone() else {
             return;
         };
-        // Several creates finish together on a fresh namespace; one send is
-        // enough. The paths stay pending, and stamped on creates, until it
-        // succeeds.
         if self.memory_paths_sending.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -652,8 +633,6 @@ impl ApiClient {
         }
     }
 
-    /// While memory paths are pending the server would classify a new file
-    /// with its defaults, so say explicitly what the mount was asked for.
     fn pending_task_type(&self, filepath: &str) -> Option<&'static str> {
         let pending = self.pending_memory_paths.lock();
         let paths = pending.as_ref()?;
@@ -921,8 +900,7 @@ impl ApiResponse {
     }
 }
 
-/// Mirrors how the server matches a filepath against memory paths: a path
-/// ending in `/` is a directory prefix, anything else is an exact file.
+/// Mirrors the server: a path ending in `/` is a prefix, anything else exact.
 fn memory_path_matches(filepath: &str, paths: &[String]) -> bool {
     paths.iter().any(|path| {
         if path.ends_with('/') {

@@ -24,8 +24,8 @@ pub struct Args {
     #[arg(long)]
     pub backend: Option<String>,
 
-    /// API key (passed by the forking parent; never set manually).
-    #[arg(long, hide_env_values = true)]
+    /// API key (handed over by the forking parent in the environment).
+    #[arg(long, env = super::mount::API_KEY_ENV, hide_env_values = true)]
     pub key: String,
 
     /// API base URL.

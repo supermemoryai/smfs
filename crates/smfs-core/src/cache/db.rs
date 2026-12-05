@@ -194,10 +194,7 @@ impl Db {
         );
     }
 
-    /// Clear the dirty watermark only if it still holds the value the push
-    /// worker observed before it read the content it uploaded. A write that
-    /// landed while the upload was in flight keeps the inode dirty, so its
-    /// flush still enqueues and the pull reconciler still leaves it alone.
+    /// No-op if a write landed since the push worker read the watermark.
     pub(crate) fn clear_dirty_if_unchanged(&self, ino: u64, observed: Option<i64>) {
         let conn = self.conn.lock();
         let _ = conn.execute(
@@ -206,8 +203,6 @@ impl Db {
         );
     }
 
-    /// Whether an upload of this inode's content is queued or in flight.
-    /// Rows the server rejected do not count: nothing is going to send them.
     pub(crate) fn has_pending_push(&self, ino: u64) -> bool {
         let conn = self.conn.lock();
         conn.query_row(
@@ -219,8 +214,6 @@ impl Db {
         .unwrap_or(false)
     }
 
-    /// Whether a create for this inode may already have reached the server
-    /// without its response being recorded.
     pub(crate) fn create_attempted(&self, ino: u64) -> bool {
         self.sync_meta_get(&create_attempt_key(ino)).is_some()
     }
@@ -235,9 +228,7 @@ impl Db {
         }
     }
 
-    /// A daemon that died mid-request leaves its rows marked inflight, and
-    /// inflight rows are never claimed again. Only one daemon owns a cache,
-    /// so anything still marked at startup is safe to hand back to the queue.
+    /// Rows left inflight by a daemon that died are handed back to the queue.
     pub(crate) fn push_queue_release_inflight(&self) -> usize {
         let conn = self.conn.lock();
         conn.execute(
@@ -333,10 +324,6 @@ impl Db {
     ///   (intermediate write is dropped on the floor).
     /// - Row exists AND inflight → write to the `pending_*` slot (if the
     ///   pending slot is also filled, the newest write wins there too).
-    ///
-    /// A row the server rejected stays parked until the user does something
-    /// new with the path: a write made after the rejection, a delete, or a
-    /// rename. Closing the file without changing it is not such an action.
     pub(crate) fn push_queue_upsert(
         &self,
         filepath: &str,
@@ -365,8 +352,6 @@ impl Db {
             .ok();
         let inflight_started = existing.and_then(|(inflight, _, _)| inflight);
 
-        // Only a content upload waits for a newer write. A rename may carry
-        // an inode too, for content still to be sent, and is always let in.
         let is_upload = matches!(op, PushOp::Create | PushOp::Update | PushOp::UploadBinary);
         if let (true, Some((_, true, rejected_at)), Some(ino)) = (is_upload, existing, content_i64)
         {
@@ -684,10 +669,8 @@ impl Db {
         out
     }
 
-    /// Inodes whose server-side processing is still under way. Drives the
-    /// status poller (loop E) and stuck detection. `failed` is as final as
-    /// `done`: such a document only changes again after a new write, and the
-    /// push for that write resets the status, so it is not polled meanwhile.
+    /// Inodes whose server-side processing has not reached `done` or `failed`.
+    /// Drives the status poller (loop E) and stuck detection.
     pub(crate) fn inodes_awaiting_done(&self) -> Vec<AwaitingDone> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(

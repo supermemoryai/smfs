@@ -20,6 +20,17 @@ impl KeySource {
     }
 }
 
+/// The API host comes from the user's own flag or stored credentials, never
+/// from a `.smfs` marker: any directory can carry one, and the key goes here.
+pub fn resolve_api_url(explicit: Option<&str>, mount_path: Option<&Path>) -> String {
+    use smfs_core::config::credentials::{load_global, load_project};
+    explicit
+        .map(str::to_string)
+        .or_else(|| mount_path.and_then(load_project).and_then(|c| c.api_url))
+        .or_else(|| load_global().and_then(|c| c.api_url))
+        .unwrap_or_else(|| "https://api.supermemory.ai".to_string())
+}
+
 /// Resolve API key with priority:
 /// 1. explicit `--key` flag
 /// 2. project-level stored credentials

@@ -41,20 +41,26 @@ async fn deletion_scan_inner(
         return Ok(0);
     };
 
+    // The cached-ID check below is the one listing would otherwise run first,
+    // with a full listing of its own. The first scan does it instead.
+    let ids_ready = api.document_ids_ready();
     let mut remote_ids: HashSet<String> = HashSet::new();
     let mut page = 1u32;
     loop {
-        let resp = api
-            .list_documents_page(&ListDocumentsReq {
-                filepath: None,
-                limit: PAGE_SIZE,
-                page,
-                include_content: Some(false),
-                sort: None,
-                order: None,
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("deletion scan list failed: {e}"))?;
+        let req = ListDocumentsReq {
+            filepath: None,
+            limit: PAGE_SIZE,
+            page,
+            include_content: Some(false),
+            sort: None,
+            order: None,
+        };
+        let resp = if ids_ready {
+            api.list_documents_page(&req).await
+        } else {
+            api.read_document_page(&req).await
+        }
+        .map_err(|e| anyhow::anyhow!("deletion scan list failed: {e}"))?;
 
         if resp.memories.is_empty() {
             break;
@@ -105,6 +111,7 @@ async fn deletion_scan_inner(
             }
         }
     }
+    api.mark_document_ids_ready();
 
     Ok(removed)
 }

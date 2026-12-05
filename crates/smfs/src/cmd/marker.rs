@@ -57,6 +57,36 @@ pub fn read_smfs_marker() -> Option<SmfsMarker> {
     read_smfs_marker_for_path(&cwd)
 }
 
+/// Marker of the mount containing `path`, regardless of the working directory.
+pub fn read_smfs_marker_containing(path: &str) -> Option<SmfsMarker> {
+    let target = if path.starts_with('/') {
+        std::path::PathBuf::from(path)
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let target = target.canonicalize().ok()?;
+    let mut dir = if target.is_dir() {
+        target.clone()
+    } else {
+        target.parent()?.to_path_buf()
+    };
+    loop {
+        let marker_file = dir.join(".smfs");
+        if marker_file.exists() {
+            let content = std::fs::read_to_string(&marker_file).ok()?;
+            let markers = parse_all_markers(&content);
+            return select_for_path(&markers, &target).map(|m| SmfsMarker {
+                namespace: m.namespace.clone(),
+                api_url: m.api_url.clone(),
+                mount_path: m.mount_path.clone(),
+            });
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
 pub fn read_smfs_marker_for_path(start: &std::path::Path) -> Option<SmfsMarker> {
     let mut dir = start.to_path_buf();
     loop {

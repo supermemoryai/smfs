@@ -20,6 +20,8 @@ use smfs_core::cache::{Db, SupermemoryFs};
 use smfs_core::daemon;
 use smfs_core::mount::{mount_fs, MountBackend, MountOpts};
 
+const PULL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Config needed to run the daemon body — subset of `mount::Args` that
 /// drives behavior. Built once by `mount::run` and passed through either
 /// an inline call (foreground) or a re-exec into `daemon-inner`.
@@ -171,6 +173,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     fs.warm_profile().await;
 
     startup.report("initial_sync", "starting initial sync")?;
+    let mut last_pull_report = Instant::now();
     let pull_succeeded = match smfs_core::sync::SyncEngine::initial_pull_with_progress(
         &fs,
         |progress| match progress {
@@ -188,7 +191,9 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
                 }
             }
             smfs_core::sync::InitialPullProgress::Pull(progress) => {
-                if progress.reconciled == 1 || progress.reconciled % 100 == 0 {
+                let overdue = last_pull_report.elapsed() >= PULL_REPORT_INTERVAL;
+                if progress.reconciled == 1 || progress.reconciled % 100 == 0 || overdue {
+                    last_pull_report = Instant::now();
                     let _ = startup.report_counts(
                         "initial_sync",
                         format!(
@@ -386,12 +391,13 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
             let _ = std::fs::remove_file(&marker_path);
         }
     }
-    let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_file(daemon::startup_path(&cfg.namespace));
     if created_dir {
         let _ = std::fs::remove_dir(&cfg.mount_path);
     }
+    // Last: `smfs unmount` returns once the pid file is gone.
+    let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }
 

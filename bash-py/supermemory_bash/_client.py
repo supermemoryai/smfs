@@ -58,8 +58,6 @@ class SupermemoryClient:
 
     async def documents_list(self, namespace: str, params: dict[str, Any]) -> dict[str, Any]:
         query = {key: params[key] for key in ("page", "limit", "sort", "order") if key in params}
-        # Memory counts are never shown; leaving the default on makes the server
-        # run a count query for every page.
         body: dict[str, Any] = {
             "include": {"content": params.get("includeContent", False), "memoryCount": False}
         }
@@ -106,12 +104,7 @@ class SupermemoryClient:
     async def documents_delete_bulk(
         self, namespace: str, params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Delete by explicit IDs or by filepath (folder prefix or exact file).
-
-        The server takes at most 100 IDs per request and never rolls back, so a
-        failed batch is reported per ID alongside what the other batches did
-        delete instead of discarding their result.
-        """
+        """Delete by explicit IDs or by filepath (folder prefix or exact file)."""
         ids = params.get("ids")
         if ids is None:
             filepath = params.get("filepath")

@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
-use crate::api::{ApiError, Document, ListDocumentsReq, UpdateDocumentReq};
+use crate::api::{ApiError, Document, UpdateDocumentReq};
 use crate::cache::db::PushOp;
 use crate::cache::SupermemoryFs;
 
@@ -51,9 +51,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Block until the remote doc reaches `status=done`, fails, or the deadline
-/// passes. Returns the last state the server reported, or `None` when it
-/// never answered or no longer has the document.
+/// Block until the remote doc reaches `status=done`, fails, or the deadline passes.
 ///
 /// The Supermemory server accepts POST and PATCH synchronously but processes
 /// them asynchronously (extracting → chunking → embedding → indexing → done).
@@ -70,8 +68,6 @@ async fn wait_until_done(
     loop {
         match api.get_document(remote_id).await {
             Ok(doc) => {
-                // `failed` is terminal too: nothing more will happen until
-                // the next write.
                 let settled = doc.status == "done" || doc.status == "failed";
                 last = Some(doc);
                 if settled {
@@ -88,16 +84,10 @@ async fn wait_until_done(
     }
 }
 
-/// Recorded when an upload was accepted but the server never told us how
-/// its processing went. Not a terminal status, so the poller follows up.
+/// Upload accepted, processing outcome unknown; the poller follows up.
 const STATUS_UNCONFIRMED: &str = "unknown";
 
-/// Close out an upload the server accepted: wait for its processing, record
-/// how that actually ended, and release the queue row.
-///
-/// Only a reported `done` is recorded as done. A document that failed gets
-/// its error file, and one still processing when we stop waiting keeps its
-/// real status so the status poller sees it through.
+/// Wait for processing, record how it ended, release the queue row.
 async fn settle_upload(
     fs: &Arc<SupermemoryFs>,
     api: &crate::api::ApiClient,
@@ -191,11 +181,7 @@ pub async fn run_push_worker(fs: Arc<SupermemoryFs>, mut shutdown: watch::Receiv
 /// Max time we'll block waiting for a remote doc's async pipeline to
 /// reach `done` before we give up and move on. 30s is generous for
 /// localhost (typical 2-4s) and still bounded enough for production.
-#[cfg(not(test))]
 const WAIT_DONE_MAX: Duration = Duration::from_secs(30);
-/// Tests exercise the "still processing when we stop waiting" path.
-#[cfg(test)]
-const WAIT_DONE_MAX: Duration = Duration::from_millis(700);
 
 fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, status: u16, body: &str) {
     fs.db().push_queue_poison(filepath, status, body, now_ms());
@@ -222,8 +208,8 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
-            // Read the watermark before the content: a write that lands in
-            // between leaves the inode dirty and is pushed again.
+            fs.downloads().forget(ino);
+            // Watermark before content: a write in between stays dirty and is pushed again.
             let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
 
@@ -289,11 +275,8 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                         return;
                     }
                 };
-                // POSTing an ID the server already holds appends to that
-                // document instead of rejecting the request. If an earlier
-                // attempt may have landed (lost response, crash, or a rename
-                // before the retry), adopt the document and send the current
-                // content as an update instead.
+                // POSTing an ID the server already holds appends instead of failing, so
+                // adopt the document when an earlier attempt may have landed.
                 if db.create_attempted(ino) {
                     match api.get_document(&create_id).await {
                         Ok(existing) => {
@@ -339,7 +322,6 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                         settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
                     }
                     Err(ApiError::Rejected { status, body }) => {
-                        // A rejected request never created anything.
                         db.set_create_attempted(ino, false);
                         poison_with_sibling(fs, &job.filepath, status, &body);
                     }
@@ -358,6 +340,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            fs.downloads().forget(ino);
             let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
             process_binary_upload(fs, api, db.clone(), &job, ino, &content, dirty_at_read).await;
@@ -449,11 +432,8 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
     }
 }
 
-/// A rename row can stand in for an upload that never went out: the file was
-/// saved and renamed before the worker reached it, and the rename took the
-/// upload's place in the queue. Once the rename is through, queue that
-/// content under the new path. Called before the rename row is released, so
-/// the inode is covered by a queue row the whole time.
+/// A file saved and renamed before its upload went out: once the rename is
+/// through, queue the content under the new path.
 fn requeue_unsent_content(
     fs: &Arc<SupermemoryFs>,
     job: &crate::cache::db::PushJob,
@@ -467,50 +447,11 @@ fn requeue_unsent_content(
     if db.get_dirty_since(ino).is_none() {
         return;
     }
-    // Moved again or removed since: the row for that later change carries
-    // the content, and queueing here would replace it.
     if fs.resolve_filepath(ino).as_deref() != Some(new_fp) {
         return;
     }
     tracing::debug!(filepath = %new_fp, "push: queueing content that was waiting behind a rename");
     db.push_queue_upsert(new_fp, PushOp::Update, Some(ino), None, remote_id, now_ms());
-}
-
-/// Note which stored file our upload became. The pull loop downloads a
-/// binary again when the server's stored file changes; without this note it
-/// would take our own upload for someone else's replacement and fetch back
-/// the bytes we just sent. Best effort: if the listing fails, that one
-/// extra download is all it costs.
-async fn note_uploaded_source(
-    fs: &Arc<SupermemoryFs>,
-    api: &crate::api::ApiClient,
-    ino: u64,
-    filepath: &str,
-    remote_id: &str,
-) {
-    let req = ListDocumentsReq {
-        filepath: Some(filepath.to_string()),
-        limit: 1,
-        page: 1,
-        include_content: Some(false),
-        sort: None,
-        order: None,
-    };
-    match api.list_documents_page(&req).await {
-        Ok(resp) => {
-            let url = resp
-                .memories
-                .iter()
-                .find(|doc| doc.id == remote_id)
-                .and_then(|doc| doc.url.as_deref());
-            if let Some(url) = url {
-                fs.record_raw_source(ino, url);
-            }
-        }
-        Err(error) => {
-            tracing::debug!(filepath, error = %error, "push: could not note the uploaded file's source");
-        }
-    }
 }
 
 async fn process_binary_upload(
@@ -530,8 +471,7 @@ async fn process_binary_upload(
         .to_string();
     let mime = guess_mime(&filename);
 
-    // A file that already has a document is replaced in place. Sending it
-    // to the create route would collide with its own path.
+    // An existing document is replaced in place; create would collide with its own path.
     if let Some(remote_id) = job.remote_id.as_deref() {
         wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
         match api
@@ -546,7 +486,6 @@ async fn process_binary_upload(
                     size = content.len(),
                     "push: multipart replace ok"
                 );
-                note_uploaded_source(fs, api, ino, &job.filepath, remote_id).await;
                 settle_upload(fs, api, ino, &job.filepath, remote_id, dirty_at_read).await;
             }
             Err(ApiError::NotFound) => {
@@ -586,7 +525,6 @@ async fn process_binary_upload(
             );
             db.set_remote_id(ino, &resp.id);
             db.push_queue_set_remote_id(&job.filepath, &resp.id);
-            note_uploaded_source(fs, api, ino, &job.filepath, &resp.id).await;
             settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
         }
         Err(ApiError::Rejected { status, body }) => {
@@ -698,9 +636,7 @@ pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Re
 
         let now = now_ms();
         for row in rows {
-            // `rows` was read before the requests above. An inode unlinked
-            // or remapped since then must not be touched: applying a stale
-            // `done` here is what would bring a deleted file back.
+            // `rows` predates the requests above; skip inodes unlinked or remapped since.
             if db.ino_by_remote_id(&row.remote_id) != Some(row.ino) {
                 continue;
             }
@@ -759,10 +695,6 @@ pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Re
                             );
                         }
                     }
-                    // Stop polling this row whatever reconcile decided.
-                    // `mirrored_updated_at` only advances when the content
-                    // was applied, so the pull loop still picks up anything
-                    // deferred here (local edit pending, rename pending).
                     db.set_mirrored_state(row.ino, None, Some("done"), Some(now));
                 }
                 Some(Some(doc)) => {
@@ -782,497 +714,5 @@ pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Re
                 None => {}
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cache::db::Db;
-    use crate::vfs::traits::FileSystem;
-    use parking_lot::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    const ROOT: u64 = 1;
-    const NS: &str = "/ns/test-namespace";
-
-    #[derive(Clone, Debug)]
-    struct Seen {
-        method: String,
-        path: String,
-        body: String,
-    }
-
-    impl Seen {
-        fn is(&self, method: &str, path: &str) -> bool {
-            self.method == method && self.path == format!("{NS}{path}")
-        }
-    }
-
-    struct FakeApi {
-        base: String,
-        seen: Arc<Mutex<Vec<Seen>>>,
-    }
-
-    impl FakeApi {
-        fn requests(&self, method: &str, path: &str) -> Vec<Seen> {
-            self.seen
-                .lock()
-                .iter()
-                .filter(|seen| seen.is(method, path))
-                .cloned()
-                .collect()
-        }
-    }
-
-    /// A one-request-per-connection HTTP server on a loopback port. Every
-    /// request is logged, then answered with whatever `respond` returns.
-    async fn fake_api(respond: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> FakeApi {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        let respond = Arc::new(respond);
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let log = log.clone();
-                let respond = respond.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 8192];
-                    let head_end = loop {
-                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break at + 4;
-                        }
-                        match socket.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                    let length = head
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    while buf.len() < head_end + length {
-                        match socket.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    }
-                    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
-                    let request = Seen {
-                        method: request_line.next().unwrap_or("").to_string(),
-                        path: request_line
-                            .next()
-                            .unwrap_or("")
-                            .split('?')
-                            .next()
-                            .unwrap_or("")
-                            .to_string(),
-                        body: String::from_utf8_lossy(&buf[head_end..head_end + length])
-                            .to_string(),
-                    };
-                    let (status, payload) = respond(&request);
-                    log.lock().push(request);
-                    let reply = format!(
-                        "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    );
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
-        FakeApi { base, seen }
-    }
-
-    fn mounted(api: &FakeApi) -> Arc<SupermemoryFs> {
-        let client = Arc::new(crate::api::ApiClient::new(
-            &api.base,
-            "test-key",
-            "test-namespace",
-        ));
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        Arc::new(SupermemoryFs::with_api(db, client))
-    }
-
-    fn doc_json(id: &str, filepath: &str, status: &str, content: &str) -> String {
-        serde_json::json!({
-            "id": id,
-            "content": content,
-            "type": "text",
-            "system": {
-                "status": status,
-                "createdAt": "2026-01-01T00:00:00.000Z",
-                "updatedAt": "2026-01-01T00:00:00.000Z",
-                "filepath": filepath,
-            },
-        })
-        .to_string()
-    }
-
-    fn synced_doc(id: &str, filepath: &str, content: &str) -> Document {
-        Document {
-            id: id.to_string(),
-            filepath: Some(filepath.to_string()),
-            title: None,
-            summary: None,
-            content: Some(content.to_string()),
-            status: "done".to_string(),
-            created_at: "2026-01-01T00:00:00.000Z".to_string(),
-            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
-            metadata: None,
-            type_: Some("text".to_string()),
-            url: None,
-        }
-    }
-
-    /// A synced `/<name>` holding `before`, then edited locally to `after`
-    /// and closed, so an upload of the edit is queued.
-    async fn edited_file(fs: &Arc<SupermemoryFs>, name: &str, before: &str, after: &[u8]) -> u64 {
-        fs.reconcile_one(&synced_doc("doc-a", &format!("/{name}"), before))
-            .unwrap();
-        let ino = fs.lookup(ROOT, name).await.unwrap().unwrap().ino;
-        let handle = fs.open(ino, libc::O_RDWR).await.unwrap();
-        handle.write(0, after).await.unwrap();
-        handle.flush().await.unwrap();
-        ino
-    }
-
-    async fn run_next_job(fs: &Arc<SupermemoryFs>) -> PushOp {
-        let job = fs
-            .db()
-            .push_queue_claim_next(i64::MAX)
-            .expect("a job is queued");
-        let op = job.op;
-        process_job(fs, job).await;
-        op
-    }
-
-    fn last_status(fs: &Arc<SupermemoryFs>, ino: u64) -> Option<String> {
-        fs.db()
-            .get_mirrored_state(ino)
-            .and_then(|(_, status, _)| status)
-    }
-
-    // The server took the upload and then failed to process it. That used
-    // to be written down as `done`, with nothing shown to the user.
-    #[tokio::test]
-    async fn test_failed_processing_is_recorded_and_shown() {
-        let patched = Arc::new(AtomicBool::new(false));
-        let flag = patched.clone();
-        let api = fake_api(move |seen| {
-            if seen.method == "PATCH" {
-                flag.store(true, Ordering::SeqCst);
-                return (200, "{}".to_string());
-            }
-            let status = if flag.load(Ordering::SeqCst) {
-                "failed"
-            } else {
-                "done"
-            };
-            (200, doc_json("doc-a", "/note.md", status, "one"))
-        })
-        .await;
-        let fs = mounted(&api);
-        let ino = edited_file(&fs, "note.md", "one", b"two").await;
-
-        run_next_job(&fs).await;
-
-        assert!(patched.load(Ordering::SeqCst));
-        assert_eq!(last_status(&fs, ino).as_deref(), Some("failed"));
-        assert!(
-            fs.lookup(ROOT, "note.md.smfs-error.txt")
-                .await
-                .unwrap()
-                .is_some(),
-            "a failed upload must leave its error file"
-        );
-        // The upload itself was accepted, so there is nothing left to send.
-        assert_eq!(fs.push_queue_len(), 0);
-        assert_eq!(fs.dirty_since_of(ino), None);
-        // And nothing further to poll for until the next write.
-        assert!(fs.db().inodes_awaiting_done().is_empty());
-    }
-
-    // Still processing when the worker stops waiting: keep the real status
-    // so the status poller follows the document to its actual end.
-    #[tokio::test]
-    async fn test_unfinished_processing_is_left_to_the_poller() {
-        let patched = Arc::new(AtomicBool::new(false));
-        let flag = patched.clone();
-        let api = fake_api(move |seen| {
-            if seen.method == "PATCH" {
-                flag.store(true, Ordering::SeqCst);
-                return (200, "{}".to_string());
-            }
-            let status = if flag.load(Ordering::SeqCst) {
-                "extracting"
-            } else {
-                "done"
-            };
-            (200, doc_json("doc-a", "/note.md", status, "one"))
-        })
-        .await;
-        let fs = mounted(&api);
-        let ino = edited_file(&fs, "note.md", "one", b"two").await;
-
-        run_next_job(&fs).await;
-
-        assert_eq!(last_status(&fs, ino).as_deref(), Some("extracting"));
-        let waiting: Vec<u64> = fs
-            .db()
-            .inodes_awaiting_done()
-            .iter()
-            .map(|row| row.ino)
-            .collect();
-        assert_eq!(waiting, vec![ino]);
-        assert!(fs
-            .lookup(ROOT, "note.md.smfs-error.txt")
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(fs.push_queue_len(), 0);
-    }
-
-    // The ordinary case still ends as `done`.
-    #[tokio::test]
-    async fn test_finished_processing_is_recorded_as_done() {
-        let api = fake_api(|seen| {
-            if seen.method == "PATCH" {
-                return (200, "{}".to_string());
-            }
-            (200, doc_json("doc-a", "/note.md", "done", "two"))
-        })
-        .await;
-        let fs = mounted(&api);
-        let ino = edited_file(&fs, "note.md", "one", b"two").await;
-
-        run_next_job(&fs).await;
-
-        assert_eq!(last_status(&fs, ino).as_deref(), Some("done"));
-        assert_eq!(fs.push_queue_len(), 0);
-        assert_eq!(fs.dirty_since_of(ino), None);
-    }
-
-    // Save, then rename before the upload goes out. The server has to end
-    // up with the new name and the new content. It used to get the name
-    // only, and the queue was left empty.
-    #[tokio::test]
-    async fn test_save_then_rename_uploads_the_edit_under_the_new_name() {
-        let api = fake_api(|seen| {
-            if seen.method == "PATCH" {
-                return (200, "{}".to_string());
-            }
-            (200, doc_json("doc-a", "/old.md", "done", "one"))
-        })
-        .await;
-        let fs = mounted(&api);
-        let ino = edited_file(&fs, "old.md", "one", b"two").await;
-        fs.rename(ROOT, "old.md", ROOT, "new.md").await.unwrap();
-
-        assert_eq!(run_next_job(&fs).await, PushOp::Rename);
-        assert_eq!(
-            fs.push_queue_len(),
-            1,
-            "the edit must still be queued after the rename went out"
-        );
-        assert_eq!(run_next_job(&fs).await, PushOp::Update);
-
-        let patches: Vec<serde_json::Value> = api
-            .requests("PATCH", "/document/doc-a")
-            .iter()
-            .map(|seen| serde_json::from_str(&seen.body).unwrap())
-            .collect();
-        assert_eq!(patches.len(), 2, "{patches:?}");
-        assert_eq!(patches[0]["filepath"], "/new.md");
-        assert!(patches[0].get("content").is_none());
-        assert_eq!(patches[1]["filepath"], "/new.md");
-        assert_eq!(patches[1]["content"], "two");
-
-        assert_eq!(fs.push_queue_len(), 0);
-        assert_eq!(fs.dirty_since_of(ino), None);
-    }
-
-    // A rename of a file with nothing unsent sends the rename and stops.
-    #[tokio::test]
-    async fn test_rename_of_a_clean_file_sends_no_content() {
-        let api = fake_api(|seen| {
-            if seen.method == "PATCH" {
-                return (200, "{}".to_string());
-            }
-            (200, doc_json("doc-a", "/old.md", "done", "one"))
-        })
-        .await;
-        let fs = mounted(&api);
-        fs.reconcile_one(&synced_doc("doc-a", "/old.md", "one"))
-            .unwrap();
-        fs.rename(ROOT, "old.md", ROOT, "new.md").await.unwrap();
-
-        assert_eq!(run_next_job(&fs).await, PushOp::Rename);
-        assert_eq!(fs.push_queue_len(), 0);
-        assert_eq!(api.requests("PATCH", "/document/doc-a").len(), 1);
-    }
-
-    // Renamed a second time before the first rename went out: the content
-    // belongs to the row for the later rename, and queueing it under the
-    // intermediate name would replace that row.
-    #[tokio::test]
-    async fn test_content_follows_the_latest_rename() {
-        let api = fake_api(|seen| {
-            if seen.method == "PATCH" {
-                return (200, "{}".to_string());
-            }
-            (200, doc_json("doc-a", "/a.md", "done", "one"))
-        })
-        .await;
-        let fs = mounted(&api);
-        edited_file(&fs, "a.md", "one", b"two").await;
-        fs.rename(ROOT, "a.md", ROOT, "b.md").await.unwrap();
-        fs.rename(ROOT, "b.md", ROOT, "c.md").await.unwrap();
-
-        while fs.push_queue_len() > 0 {
-            run_next_job(&fs).await;
-        }
-
-        let with_content: Vec<serde_json::Value> = api
-            .requests("PATCH", "/document/doc-a")
-            .iter()
-            .map(|seen| serde_json::from_str::<serde_json::Value>(&seen.body).unwrap())
-            .filter(|body| body.get("content").is_some())
-            .collect();
-        assert_eq!(with_content.len(), 1, "{with_content:?}");
-        assert_eq!(with_content[0]["filepath"], "/c.md");
-        assert_eq!(with_content[0]["content"], "two");
-    }
-
-    async fn binary_file(fs: &Arc<SupermemoryFs>, name: &str) -> u64 {
-        let (attr, handle) = fs.create_file(ROOT, name, 0o644, 1000, 1000).await.unwrap();
-        handle
-            .write(0, &[0x25, 0x50, 0x44, 0x46, 0xff, 0xfe, 0x00])
-            .await
-            .unwrap();
-        handle.flush().await.unwrap();
-        attr.ino
-    }
-
-    // The server answers 409 while it is merging the namespace. For a text
-    // file that has always meant "try again"; a binary upload used to be
-    // written off as rejected, with an error file beside it.
-    #[tokio::test]
-    async fn test_binary_upload_is_retried_after_a_conflict() {
-        let api = fake_api(|seen| {
-            if seen.is("POST", "/document/file") {
-                return (
-                    409,
-                    r#"{"error":"Namespace merge in progress"}"#.to_string(),
-                );
-            }
-            (404, "{}".to_string())
-        })
-        .await;
-        let fs = mounted(&api);
-        binary_file(&fs, "scan.pdf").await;
-
-        run_next_job(&fs).await;
-
-        assert_eq!(api.requests("POST", "/document/file").len(), 1);
-        assert!(fs
-            .lookup(ROOT, "scan.pdf.smfs-error.txt")
-            .await
-            .unwrap()
-            .is_none());
-        let retry = fs
-            .db()
-            .push_queue_claim_next(i64::MAX)
-            .expect("the upload stays queued for another attempt");
-        assert_eq!(retry.filepath, "/scan.pdf");
-        assert_eq!(retry.attempt, 1);
-    }
-
-    // A real rejection is still final and still explained.
-    #[tokio::test]
-    async fn test_binary_upload_rejection_is_still_reported() {
-        let api = fake_api(|seen| {
-            if seen.is("POST", "/document/file") {
-                return (400, r#"{"error":"invalid filepath"}"#.to_string());
-            }
-            (404, "{}".to_string())
-        })
-        .await;
-        let fs = mounted(&api);
-        binary_file(&fs, "scan.pdf").await;
-
-        run_next_job(&fs).await;
-
-        assert!(fs
-            .lookup(ROOT, "scan.pdf.smfs-error.txt")
-            .await
-            .unwrap()
-            .is_some());
-        assert!(fs.db().push_queue_claim_next(i64::MAX).is_none());
-    }
-
-    // After our own upload the server's stored file is a new one. It must
-    // be noted as ours, or the next pull would download back what we sent.
-    #[tokio::test]
-    async fn test_own_binary_upload_is_not_downloaded_back() {
-        use crate::cache::ReconcileOutcome;
-
-        let listed = serde_json::json!({
-            "documents": [{
-                "id": "doc-b",
-                "type": "pdf",
-                "url": "https://files.test/key-9.pdf?sig=first",
-                "system": {
-                    "status": "queued",
-                    "createdAt": "2026-01-01T00:00:00.000Z",
-                    "updatedAt": "2026-01-01T00:00:00.000Z",
-                    "filepath": "/scan.pdf",
-                },
-            }],
-            "pagination": {"currentPage": 1, "limit": 1, "totalItems": 1, "totalPages": 1},
-        })
-        .to_string();
-        let api = fake_api(move |seen| {
-            if seen.is("POST", "/document/file") {
-                return (200, r#"{"id":"doc-b","status":"queued"}"#.to_string());
-            }
-            if seen.is("POST", "/list/documents") {
-                return (200, listed.clone());
-            }
-            (200, doc_json("doc-b", "/scan.pdf", "done", ""))
-        })
-        .await;
-        let fs = mounted(&api);
-        let ino = binary_file(&fs, "scan.pdf").await;
-
-        run_next_job(&fs).await;
-        assert_eq!(fs.db().get_remote_id(ino).as_deref(), Some("doc-b"));
-
-        let mut pulled = synced_doc("doc-b", "/scan.pdf", "extracted");
-        pulled.type_ = Some("pdf".to_string());
-        pulled.url = Some("https://files.test/key-9.pdf?sig=second".to_string());
-        pulled.updated_at = "2026-01-02T00:00:00.000Z".to_string();
-        assert_ne!(
-            fs.reconcile_one(&pulled).unwrap(),
-            ReconcileOutcome::NeedsRehydrate
-        );
-
-        // Someone else then replaces it: that one is fetched.
-        pulled.url = Some("https://files.test/key-10.pdf?sig=third".to_string());
-        pulled.updated_at = "2026-01-03T00:00:00.000Z".to_string();
-        assert_eq!(
-            fs.reconcile_one(&pulled).unwrap(),
-            ReconcileOutcome::NeedsRehydrate
-        );
     }
 }

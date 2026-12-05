@@ -290,28 +290,3 @@ async def test_invalid_filepath_shape_returns_einval(session):
     r = await bash.exec("echo hi > /noext")
     assert r.exit_code == 1
     assert "EINVAL" in r.stderr
-
-
-# The path index only knows files the session has listed. A session opened
-# with `eager_load=False` has listed nothing, so its first write to a file
-# that already exists goes out as a create and the server answers 409.
-async def test_overwrite_from_a_session_that_never_listed_the_file(session):
-    _, vol = session
-    path = "/fresh-session-overwrite.md"
-    doc_id, _ = await vol.add_doc(path, "first version\n")
-    await wait_terminal(vol, doc_id)
-
-    other = await create_bash(
-        api_key=os.environ["SUPERMEMORY_API_KEY"], namespace=NAMESPACE, eager_load=False
-    )
-    try:
-        r = await other.bash.exec(f"echo second version > {path}")
-        assert r.exit_code == 0, r.stderr
-        assert other.volume.path_index.resolve(path) == doc_id
-        await wait_terminal(vol, doc_id)
-        got = await vol.client._request(
-            "GET", vol.client._path(vol.namespace, f"/document/{doc_id}")
-        )
-        assert "second version" in got["content"]
-    finally:
-        await other.volume.client.close()

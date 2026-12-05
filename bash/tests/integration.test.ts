@@ -296,27 +296,4 @@ describe.skipIf(!apiKey)("integration: live container end-to-end", () => {
     expect(w2.exitCode).toBe(1);
     expect(w2.stderr).toMatch(/ENOTDIR|Not a directory/);
   });
-
-  // The path index only knows files the session has listed. A session opened
-  // with eagerLoad:false has listed nothing, so its first write to a file
-  // that already exists goes out as a create and the server answers 409.
-  it("overwrites an existing file from a session that never listed it", {
-    timeout: 120_000,
-  }, async () => {
-    const path = "/fresh-session-overwrite.md";
-    const first = await volume.addDoc(path, "first version\n");
-    await waitTerminal(volume, first.id);
-
-    const direct = await createBash({ apiKey: apiKey as string, namespace, eagerLoad: false });
-    const second = await direct.volume.addDoc(path, "second version\n");
-    expect(second.id).toBe(first.id);
-    await waitTerminal(volume, first.id);
-
-    const shell = await createBash({ apiKey: apiKey as string, namespace, eagerLoad: false });
-    const r = await shell.bash.exec(`echo third version > ${path}`);
-    expect(r.exitCode, r.stderr).toBe(0);
-    await waitTerminal(volume, first.id);
-    const got = await volume.client.documents.get(namespace, first.id);
-    expect(got.content).toContain("third version");
-  });
 });

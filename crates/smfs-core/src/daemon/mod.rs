@@ -63,8 +63,13 @@ pub fn ensure_dirs() -> std::io::Result<()> {
 /// does not actually send a signal — it's just a liveness probe that
 /// succeeds iff the process exists and we're permitted to signal it.
 /// Using a subprocess avoids needing `unsafe` (the crate is
-/// `#![forbid(unsafe_code)]`).
+/// `#![forbid(unsafe_code)]`). Linux reads `/proc` instead: minimal
+/// container images have no `kill` program.
 pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(alive) = alive_per_proc(std::path::Path::new("/proc"), pid) {
+        return alive;
+    }
     std::process::Command::new("kill")
         .arg("-0")
         .arg(pid.to_string())
@@ -73,6 +78,26 @@ pub fn pid_alive(pid: u32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// `None` when there is no process table under `proc`. Zombies count as gone.
+#[cfg(target_os = "linux")]
+fn alive_per_proc(proc: &std::path::Path, pid: u32) -> Option<bool> {
+    if !proc.join("self").exists() {
+        return None;
+    }
+    let entry = proc.join(pid.to_string());
+    match std::fs::read_to_string(entry.join("stat")) {
+        // "<pid> (<name>) <state> ..."; the name may itself contain ')'.
+        Ok(stat) => {
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next());
+            Some(!matches!(state, Some('Z' | 'X' | 'x')))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => Some(entry.exists()),
+    }
 }
 
 /// Read the pid from a per-namespace pid file, or return None.
