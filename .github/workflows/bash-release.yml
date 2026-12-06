@@ -63,11 +63,10 @@ jobs:
           bun-version: latest
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
       - run: bun install --frozen-lockfile
       - run: bun run build
-      # npm bundled with Node 20 is too old for OIDC; need >= 11.5.1
       - run: npm install -g npm@latest
       - run: npm publish --access public
       - name: Push git tag
