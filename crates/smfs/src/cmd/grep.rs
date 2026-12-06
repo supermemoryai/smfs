@@ -1,4 +1,4 @@
-//! `smfs grep` — semantic search across a mounted container.
+//! `smfs grep` — semantic search across a mounted namespace.
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
@@ -90,9 +90,9 @@ pub struct Args {
     /// Directory path to scope the search (optional).
     pub path: Option<String>,
 
-    /// Container tag (auto-detected from .smfs marker if not given).
+    /// Namespace (auto-detected from .smfs marker if not given).
     #[arg(long)]
-    pub tag: Option<String>,
+    pub namespace: Option<String>,
 
     /// Supermemory API key (resolved from stored credentials if omitted).
     #[arg(long)]
@@ -117,56 +117,31 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let marker = read_smfs_marker();
+    let marker = args
+        .path
+        .as_deref()
+        .and_then(super::marker::read_smfs_marker_containing)
+        .or_else(read_smfs_marker);
 
-    // Resolve container tag + API URL.
-    let (tag, api_url) = if let Some(tag) = &args.tag {
-        let url = args
-            .api_url
-            .clone()
-            .unwrap_or_else(|| "https://api.supermemory.ai".to_string());
-        (tag.clone(), url)
-    } else if let Some(ref m) = marker {
-        let url = args.api_url.clone().unwrap_or_else(|| m.api_url.clone());
-        (m.tag.clone(), url)
-    } else {
-        anyhow::bail!(
-            "No container tag found. Either run from inside a mounted directory or pass --tag."
-        );
+    let namespace = match (&args.namespace, &marker) {
+        (Some(namespace), _) => namespace.clone(),
+        (None, Some(m)) => m.namespace.clone(),
+        (None, None) => anyhow::bail!(
+            "No namespace found. Either run from inside a mounted directory or pass --namespace."
+        ),
     };
 
     let mount_path = marker
         .as_ref()
         .and_then(|m| m.mount_path.as_deref())
         .map(std::path::Path::new);
+    let api_url = super::auth::resolve_api_url(args.api_url.as_deref(), mount_path);
     let key = super::auth::resolve_api_key(args.key.as_deref(), mount_path)?;
 
-    let client = smfs_core::api::ApiClient::new(&api_url, &key, &tag);
+    let client = smfs_core::api::ApiClient::new(&api_url, &key, &namespace);
 
-    // Determine filepath prefix from path arg, stripping the mount path if present.
-    // Canonicalize the mount path from the marker. If no marker was found from CWD,
-    // try resolving one from the path argument itself (handles calling from outside).
-    let canonical_mount = mount_path
-        .and_then(|mp| mp.canonicalize().ok())
-        .or_else(|| {
-            args.path.as_deref().and_then(|p| {
-                let target = if p.starts_with('/') {
-                    Path::new(p).to_path_buf()
-                } else {
-                    std::env::current_dir().ok()?.join(p)
-                };
-                let target = target.canonicalize().ok()?;
-                let search_from = if target.is_dir() {
-                    target
-                } else {
-                    target.parent()?.to_path_buf()
-                };
-                let m = super::marker::read_smfs_marker_for_path(&search_from)?;
-                m.mount_path
-                    .as_deref()
-                    .and_then(|mp| Path::new(mp).canonicalize().ok())
-            })
-        });
+    // Make the path argument relative to the mount.
+    let canonical_mount = mount_path.and_then(|mp| mp.canonicalize().ok());
 
     let filepath = args.path.as_deref().and_then(|p| {
         let raw = if p.starts_with('/') {

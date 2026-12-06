@@ -13,7 +13,7 @@ from supermemory_bash._volume import (
 
 def _make_volume(client: MagicMock | None = None) -> SupermemoryVolume:
     c = client or MagicMock()
-    return SupermemoryVolume(c, "test-tag")
+    return SupermemoryVolume(c, "test-ns")
 
 
 def test_is_reserved_path_true_for_profile_md() -> None:

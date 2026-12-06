@@ -10,7 +10,7 @@
 //!
 //! - **Loop E — inflight status poller.** For every doc we've POSTed whose
 //!   `fs_remote.last_status` hasn't reached `done` yet, periodically
-//!   `GET /v3/documents/:id` on an age-bucketed cadence. Updates
+//!   `GET /ns/{namespace}/document/{id}` on an age-bucketed cadence. Updates
 //!   `mirrored_updated_at` when status flips to `done` so the pull
 //!   reconciler's watermark stays honest. Logs INFO/WARN/STOP tiers for
 //!   stuck-processing detection.
@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
-use crate::api::{ApiError, UpdateDocumentReq};
+use crate::api::{ApiError, Document, UpdateDocumentReq};
 use crate::cache::db::PushOp;
 use crate::cache::SupermemoryFs;
 
@@ -51,27 +51,72 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Block until the remote doc reaches `status=done` or the deadline passes.
+/// Block until the remote doc reaches `status=done`, fails, or the deadline passes.
 ///
 /// The Supermemory server accepts POST and PATCH synchronously but processes
 /// them asynchronously (extracting → chunking → embedding → indexing → done).
 /// Issuing a second PATCH *while* the doc is still processing silently drops
 /// the new content, so before we send a follow-up write on the same doc we
 /// must wait for the previous one to finish.
-async fn wait_until_done(api: &crate::api::ApiClient, remote_id: &str, max_wait: Duration) -> bool {
+async fn wait_until_done(
+    api: &crate::api::ApiClient,
+    remote_id: &str,
+    max_wait: Duration,
+) -> Option<Document> {
     let deadline = tokio::time::Instant::now() + max_wait;
+    let mut last = None;
     loop {
         match api.get_document(remote_id).await {
-            Ok(doc) if doc.status == "done" => return true,
-            Ok(_) => {}
-            Err(ApiError::NotFound) => return false,
+            Ok(doc) => {
+                let settled = doc.status == "done" || doc.status == "failed";
+                last = Some(doc);
+                if settled {
+                    return last;
+                }
+            }
+            Err(ApiError::NotFound) => return None,
             Err(_) => {}
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return last;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Upload accepted, processing outcome unknown; the poller follows up.
+const STATUS_UNCONFIRMED: &str = "unknown";
+
+/// Wait for processing, record how it ended, release the queue row.
+async fn settle_upload(
+    fs: &Arc<SupermemoryFs>,
+    api: &crate::api::ApiClient,
+    ino: u64,
+    filepath: &str,
+    remote_id: &str,
+    dirty_at_read: Option<i64>,
+) {
+    let db = fs.db();
+    let settled = wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
+    match settled.as_ref() {
+        Some(doc) if doc.status == "failed" => {
+            tracing::warn!(
+                filepath,
+                remote_id,
+                "push: server failed to process the upload"
+            );
+            db.set_mirrored_state(ino, None, Some("failed"), Some(now_ms()));
+            fs.write_processing_error(ino, doc);
+        }
+        other => {
+            let status = other.map_or(STATUS_UNCONFIRMED, |doc| doc.status.as_str());
+            db.set_mirrored_state(ino, None, Some(status), Some(now_ms()));
+            fs.remove_error_sibling(filepath);
+        }
+    }
+    db.clear_dirty_if_unchanged(ino, dirty_at_read);
+    db.push_queue_finalize_success(filepath, now_ms());
+    db.push_notify().notify_one();
 }
 
 /// Max number of pushes we allow in flight concurrently per mount.
@@ -163,12 +208,16 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            fs.downloads().forget(ino);
+            // Watermark before content: a write in between stays dirty and is pushed again.
+            let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
 
             // Non-UTF-8 → route through multipart; JSON content column
             // rejects null bytes.
             if std::str::from_utf8(&content).is_err() {
-                process_binary_upload(fs, api, db.clone(), &job, ino, &content).await;
+                process_binary_upload(fs, api, db.clone(), &job, ino, &content, dirty_at_read)
+                    .await;
                 return;
             }
             let text = std::str::from_utf8(&content)
@@ -191,11 +240,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                         tracing::debug!(filepath = %job.filepath, remote_id, "push: PATCH ok");
                         // Block until the PATCH's reprocessing settles, so
                         // the next coalesced write sees a `done` doc.
-                        wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
-                        db.set_mirrored_state(ino, None, Some("done"), Some(now_ms()));
-                        db.set_dirty_since(ino, None);
-                        db.push_queue_finalize_success(&job.filepath, now_ms());
-                        db.push_notify().notify_one();
+                        settle_upload(fs, api, ino, &job.filepath, remote_id, dirty_at_read).await;
                     }
                     Err(ApiError::NotFound) => {
                         tracing::warn!(filepath = %job.filepath, remote_id, "push: PATCH 404; clearing remote_id and retrying as POST");
@@ -218,20 +263,66 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                     }
                 }
             } else {
-                match api.create_document(&text, &job.filepath).await {
+                let create_id = match db.document_create_id(ino) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        db.push_queue_finalize_failure(
+                            &job.filepath,
+                            &error.to_string(),
+                            now_ms(),
+                            backoff_ms(job.attempt),
+                        );
+                        return;
+                    }
+                };
+                // POSTing an ID the server already holds appends instead of failing, so
+                // adopt the document when an earlier attempt may have landed.
+                if db.create_attempted(ino) {
+                    match api.get_document(&create_id).await {
+                        Ok(existing) => {
+                            tracing::info!(filepath = %job.filepath, remote_id = %existing.id, "push: earlier create landed; retrying as update");
+                            db.set_remote_id(ino, &existing.id);
+                            db.push_queue_set_remote_id(&job.filepath, &existing.id);
+                            db.set_create_attempted(ino, false);
+                            db.push_queue_finalize_failure(
+                                &job.filepath,
+                                "create_recovered_retry_update",
+                                now_ms(),
+                                0,
+                            );
+                            db.push_notify().notify_one();
+                            return;
+                        }
+                        Err(ApiError::NotFound) => {}
+                        Err(e) => {
+                            let bo = backoff_ms(job.attempt);
+                            tracing::warn!(filepath = %job.filepath, attempt = job.attempt, backoff_ms = bo, error = %e, "push: create recovery lookup failed");
+                            db.push_queue_finalize_failure(
+                                &job.filepath,
+                                &e.to_string(),
+                                now_ms(),
+                                bo,
+                            );
+                            return;
+                        }
+                    }
+                }
+                db.set_create_attempted(ino, true);
+                match api
+                    .create_document_with_id(&text, &job.filepath, Some(&create_id))
+                    .await
+                {
                     Ok(resp) => {
                         tracing::debug!(filepath = %job.filepath, remote_id = %resp.id, "push: POST ok");
                         db.set_remote_id(ino, &resp.id);
                         db.push_queue_set_remote_id(&job.filepath, &resp.id);
+                        db.set_create_attempted(ino, false);
                         // Wait for this POST's pipeline to reach `done` so
                         // a coalesced follow-up PATCH lands cleanly.
-                        wait_until_done(api, &resp.id, WAIT_DONE_MAX).await;
-                        db.set_mirrored_state(ino, None, Some("done"), Some(now_ms()));
-                        db.set_dirty_since(ino, None);
-                        db.push_queue_finalize_success(&job.filepath, now_ms());
-                        db.push_notify().notify_one();
+                        settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
                     }
                     Err(ApiError::Rejected { status, body }) => {
+                        db.set_create_attempted(ino, false);
                         poison_with_sibling(fs, &job.filepath, status, &body);
                     }
                     Err(e) => {
@@ -249,8 +340,10 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            fs.downloads().forget(ino);
+            let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
-            process_binary_upload(fs, api, db.clone(), &job, ino, &content).await;
+            process_binary_upload(fs, api, db.clone(), &job, ino, &content, dirty_at_read).await;
         }
 
         PushOp::Delete => {
@@ -302,6 +395,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
 
             let Some(remote_id) = remote_id else {
                 tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename target has no remote doc; nothing to do");
+                requeue_unsent_content(fs, &job, &new_fp, None);
                 db.push_queue_finalize_success(&job.filepath, now_ms());
                 db.push_notify().notify_one();
                 return;
@@ -320,6 +414,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 Ok(()) => {
                     tracing::debug!(old = %job.filepath, new = %new_fp, remote_id, "push: rename ok");
                     wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
+                    requeue_unsent_content(fs, &job, &new_fp, Some(&remote_id));
                     db.push_queue_finalize_success(&job.filepath, now_ms());
                     db.push_notify().notify_one();
                 }
@@ -337,6 +432,28 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
     }
 }
 
+/// A file saved and renamed before its upload went out: once the rename is
+/// through, queue the content under the new path.
+fn requeue_unsent_content(
+    fs: &Arc<SupermemoryFs>,
+    job: &crate::cache::db::PushJob,
+    new_fp: &str,
+    remote_id: Option<&str>,
+) {
+    let Some(ino) = job.content_ino else {
+        return;
+    };
+    let db = fs.db();
+    if db.get_dirty_since(ino).is_none() {
+        return;
+    }
+    if fs.resolve_filepath(ino).as_deref() != Some(new_fp) {
+        return;
+    }
+    tracing::debug!(filepath = %new_fp, "push: queueing content that was waiting behind a rename");
+    db.push_queue_upsert(new_fp, PushOp::Update, Some(ino), None, remote_id, now_ms());
+}
+
 async fn process_binary_upload(
     fs: &Arc<SupermemoryFs>,
     api: &crate::api::ApiClient,
@@ -344,6 +461,7 @@ async fn process_binary_upload(
     job: &crate::cache::db::PushJob,
     ino: u64,
     content: &[u8],
+    dirty_at_read: Option<i64>,
 ) {
     let filename = job
         .filepath
@@ -352,6 +470,46 @@ async fn process_binary_upload(
         .unwrap_or("file")
         .to_string();
     let mime = guess_mime(&filename);
+
+    // An existing document is replaced in place; create would collide with its own path.
+    if let Some(remote_id) = job.remote_id.as_deref() {
+        wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
+        match api
+            .update_document_multipart(remote_id, content, &job.filepath, &mime, &filename)
+            .await
+        {
+            Ok(resp) => {
+                tracing::debug!(
+                    filepath = %job.filepath,
+                    remote_id = %resp.id,
+                    mime,
+                    size = content.len(),
+                    "push: multipart replace ok"
+                );
+                settle_upload(fs, api, ino, &job.filepath, remote_id, dirty_at_read).await;
+            }
+            Err(ApiError::NotFound) => {
+                tracing::warn!(filepath = %job.filepath, remote_id, "push: multipart replace 404; clearing remote_id and retrying as upload");
+                db.clear_remote_id_after_404(&job.filepath, remote_id);
+                db.push_queue_finalize_failure(
+                    &job.filepath,
+                    "replace_404_retry_create",
+                    now_ms(),
+                    0,
+                );
+                db.push_notify().notify_one();
+            }
+            Err(ApiError::Rejected { status, body }) => {
+                poison_with_sibling(fs, &job.filepath, status, &body);
+            }
+            Err(e) => {
+                let bo = backoff_ms(job.attempt);
+                tracing::warn!(filepath = %job.filepath, attempt = job.attempt, backoff_ms = bo, error = %e, "push: multipart replace failed");
+                db.push_queue_finalize_failure(&job.filepath, &e.to_string(), now_ms(), bo);
+            }
+        }
+        return;
+    }
 
     match api
         .create_document_multipart(content, &job.filepath, &mime, &filename)
@@ -367,11 +525,7 @@ async fn process_binary_upload(
             );
             db.set_remote_id(ino, &resp.id);
             db.push_queue_set_remote_id(&job.filepath, &resp.id);
-            wait_until_done(api, &resp.id, WAIT_DONE_MAX).await;
-            db.set_mirrored_state(ino, None, Some("done"), Some(now_ms()));
-            db.set_dirty_since(ino, None);
-            db.push_queue_finalize_success(&job.filepath, now_ms());
-            db.push_notify().notify_one();
+            settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
         }
         Err(ApiError::Rejected { status, body }) => {
             poison_with_sibling(fs, &job.filepath, status, &body);
@@ -444,11 +598,7 @@ fn stuck_tier(age_ms: i64) -> StuckTier {
     }
 }
 
-/// Run loop E: the inflight status poller. One
-/// `GET /v3/documents/processing` per tick — regardless of how many
-/// docs are currently in flight — tells us the set of still-processing
-/// ids. Anything local that's no longer in that set has reached a
-/// terminal state; we issue a per-id GET only in that transition case.
+// Apply terminal content before acknowledging its remote version.
 pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Receiver<bool>) {
     if fs.api().is_none() {
         return;
@@ -468,25 +618,29 @@ pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Re
             continue;
         }
 
-        let processing = match api.get_processing_documents().await {
-            Ok(docs) => {
+        let ids: Vec<&str> = rows.iter().map(|row| row.remote_id.as_str()).collect();
+        let states = match api.get_document_states(&ids).await {
+            Ok(states) => {
                 tracing::debug!(
-                    returned = docs.len(),
+                    returned = states.len(),
                     tracked = rows.len(),
-                    "inflight bulk poll"
+                    "inflight poll"
                 );
-                docs
+                states
             }
             Err(e) => {
-                tracing::debug!(error = %e, "inflight bulk poll failed");
+                tracing::debug!(error = %e, "inflight poll failed");
                 continue;
             }
         };
-        let processing_map: std::collections::HashMap<&str, &crate::api::Document> =
-            processing.iter().map(|d| (d.id.as_str(), d)).collect();
 
         let now = now_ms();
         for row in rows {
+            // `rows` predates the requests above; skip inodes unlinked or remapped since.
+            if db.ino_by_remote_id(&row.remote_id) != Some(row.ino) {
+                continue;
+            }
+
             // Stuck tiers key on age since last observation, same as before.
             let age = row.last_status_at.map(|t| now - t).unwrap_or(0);
             match stuck_tier(age) {
@@ -521,44 +675,43 @@ pub async fn run_inflight_poller(fs: Arc<SupermemoryFs>, mut shutdown: watch::Re
                 StuckTier::Ok => {}
             }
 
-            if let Some(doc) = processing_map.get(row.remote_id.as_str()) {
-                // Still in the processing list — update status; mirrored_at
-                // stays unchanged (we only advance it when done is confirmed).
-                db.set_mirrored_state(row.ino, None, Some(&doc.status), Some(now));
-            } else {
-                // Disappeared from the processing list — terminal state.
-                // Fall back to a single GET to learn which terminal.
-                match api.get_document(&row.remote_id).await {
-                    Ok(doc) if doc.status == "done" => {
-                        let mirrored = crate::cache::parse_iso_to_ms(&doc.updated_at);
-                        db.set_mirrored_state(row.ino, mirrored, Some("done"), Some(now));
-                        tracing::debug!(
-                            ino = row.ino,
-                            remote_id = %row.remote_id,
-                            "push: status done"
-                        );
+            match states.get(row.remote_id.as_str()) {
+                Some(Some(doc)) if doc.status == "done" => {
+                    match fs.reconcile_inflight_document(doc) {
+                        Ok(outcome) => {
+                            tracing::debug!(
+                                ino = row.ino,
+                                remote_id = %row.remote_id,
+                                ?outcome,
+                                "push: terminal content reconciled"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                ino = row.ino,
+                                remote_id = %row.remote_id,
+                                error = %error,
+                                "push: terminal content reconciliation failed"
+                            );
+                        }
                     }
-                    Ok(doc) => {
-                        db.set_mirrored_state(row.ino, None, Some(&doc.status), Some(now));
-                    }
-                    Err(ApiError::NotFound) => {
-                        tracing::warn!(
-                            ino = row.ino,
-                            remote_id = %row.remote_id,
-                            "push: terminal-state GET 404; remote doc vanished"
-                        );
-                        db.delete_remote_id(row.ino);
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            ino = row.ino,
-                            remote_id = %row.remote_id,
-                            error = %e,
-                            "push: terminal-state GET error"
-                        );
-                        db.set_mirrored_state(row.ino, None, None, Some(now));
+                    db.set_mirrored_state(row.ino, None, Some("done"), Some(now));
+                }
+                Some(Some(doc)) => {
+                    db.set_mirrored_state(row.ino, None, Some(&doc.status), Some(now));
+                    if doc.status == "failed" {
+                        fs.write_processing_error(row.ino, doc);
                     }
                 }
+                Some(None) => {
+                    tracing::warn!(
+                        ino = row.ino,
+                        remote_id = %row.remote_id,
+                        "push: remote doc vanished while awaiting done"
+                    );
+                    db.delete_remote_id(row.ino);
+                }
+                None => {}
             }
         }
     }

@@ -21,9 +21,9 @@ pub struct StartupReporter {
 }
 
 impl StartupReporter {
-    pub fn new(tag: &str) -> Self {
+    pub fn new(namespace: &str) -> Self {
         Self {
-            path: smfs_core::daemon::startup_path(tag),
+            path: smfs_core::daemon::startup_path(namespace),
             seq: 0,
         }
     }
@@ -68,8 +68,8 @@ impl StartupReporter {
     }
 }
 
-pub fn read_progress(tag: &str) -> Option<(String, StartupProgress)> {
-    let body = std::fs::read_to_string(smfs_core::daemon::startup_path(tag)).ok()?;
+pub fn read_progress(namespace: &str) -> Option<(String, StartupProgress)> {
+    let body = std::fs::read_to_string(smfs_core::daemon::startup_path(namespace)).ok()?;
     let progress = serde_json::from_str(&body).ok()?;
     Some((body, progress))
 }

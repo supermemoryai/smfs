@@ -7,7 +7,7 @@ import { SupermemoryVolume } from "../src/volume.js";
 // remain here, asserting clean ENOSYS surfaces.
 
 const fakeClient = {} as unknown as Supermemory;
-const fs = () => new SupermemoryFs(new SupermemoryVolume(fakeClient, "test-tag"));
+const fs = () => new SupermemoryFs(new SupermemoryVolume(fakeClient, "test-ns"));
 
 describe("SupermemoryFs — unsupported methods throw ENOSYS", () => {
   it("chmod", async () => {

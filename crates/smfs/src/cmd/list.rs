@@ -16,18 +16,18 @@ pub async fn run() -> Result<()> {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Some(tag) = name.strip_suffix(".sock") else {
+            let Some(namespace) = name.strip_suffix(".sock") else {
                 continue;
             };
-            match send_request(tag, Request::Status).await {
+            match send_request(namespace, Request::Status).await {
                 Ok(Response::Status {
-                    tag,
+                    namespace,
                     mount_path,
                     pid,
                     uptime_secs,
                     queue_len,
                     ..
-                }) => rows.push((tag, mount_path, pid, uptime_secs, queue_len)),
+                }) => rows.push((namespace, mount_path, pid, uptime_secs, queue_len)),
                 Ok(_) | Err(_) => {
                     // Stale socket — cleanup sweep is the mount command's job.
                 }
@@ -40,12 +40,12 @@ pub async fn run() -> Result<()> {
     }
     println!(
         "{:<24}  {:<10}  {:<10}  {:<10}  MOUNT",
-        "TAG", "PID", "UPTIME", "QUEUE"
+        "NAMESPACE", "PID", "UPTIME", "QUEUE"
     );
-    for (tag, mount_path, pid, uptime, queue) in rows {
+    for (namespace, mount_path, pid, uptime, queue) in rows {
         println!(
             "{:<24}  {:<10}  {:<10}  {:<10}  {}",
-            tag,
+            namespace,
             pid,
             format_uptime(uptime),
             queue,

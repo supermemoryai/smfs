@@ -10,11 +10,11 @@ use tokio::net::UnixStream;
 
 use super::protocol::{Request, Response};
 
-/// Send a single request to the daemon that owns the given tag. Returns
+/// Send a single request to the daemon that owns the given namespace. Returns
 /// an error if the daemon isn't running / socket doesn't exist / daemon
 /// closes without replying.
-pub async fn send_request(tag: &str, req: Request) -> Result<Response> {
-    let socket = super::socket_path(tag);
+pub async fn send_request(namespace: &str, req: Request) -> Result<Response> {
+    let socket = super::socket_path(namespace);
     send_request_to_path(&socket, req).await
 }
 

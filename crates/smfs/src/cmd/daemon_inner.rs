@@ -12,9 +12,9 @@ use smfs_core::mount::MountBackend;
 
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Container tag.
+    /// Namespace.
     #[arg(long)]
-    pub container_tag: String,
+    pub namespace: String,
 
     /// Mount path.
     #[arg(long)]
@@ -24,8 +24,8 @@ pub struct Args {
     #[arg(long)]
     pub backend: Option<String>,
 
-    /// API key (passed by the forking parent; never set manually).
-    #[arg(long, hide_env_values = true)]
+    /// API key (handed over by the forking parent in the environment).
+    #[arg(long, env = super::mount::API_KEY_ENV, hide_env_values = true)]
     pub key: String,
 
     /// API base URL.
@@ -66,12 +66,12 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Detach stdin from the controlling TTY so closing the parent shell
     // doesn't send us SIGHUP. `setsid` is the POSIX primitive; stdin/out
-    // are already redirected by the parent to the per-tag log file.
+    // are already redirected by the parent to the per-namespace log file.
     #[cfg(unix)]
     detach_from_tty();
 
     let cfg = DaemonConfig {
-        container_tag: args.container_tag,
+        namespace: args.namespace,
         mount_path: args.mount,
         backend,
         api_key: args.key,
