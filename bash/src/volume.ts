@@ -1,20 +1,33 @@
 import type Supermemory from "supermemory";
-import type { DocumentListResponse } from "supermemory/resources/documents";
-import type { SearchMemoriesParams } from "supermemory/resources/search";
-import type { ProfileResponse } from "supermemory/resources/top-level";
 import { ebusy, eexist, efbig, eio, enoent } from "./errors.js";
 import { PathIndex } from "./path-index.js";
 import { SessionCache, type SessionCacheOptions } from "./session-cache.js";
 import { assertWritable } from "./validation/pipeline.js";
 
-// SDK's Memory type omits `filepath` and the per-status error fields.
-type MemoryWithPath = DocumentListResponse.Memory & {
+type ProfileResponse = Awaited<ReturnType<Supermemory["profile"]>>;
+type WireDocument = Awaited<ReturnType<Supermemory["list"]>>["documents"][number];
+type MemoryWithPath = WireDocument & {
   filepath?: string;
+  status: string;
+  updatedAt: string;
   errorMessage?: string;
   errorReason?: string;
   error?: string;
   failureReason?: string;
 };
+
+function documentWithPath(doc: WireDocument): MemoryWithPath {
+  const system = doc.system as WireDocument["system"] & { filepath?: string | null };
+  return {
+    ...doc,
+    filepath: system.filepath ?? undefined,
+    status: system.status,
+    updatedAt: system.updatedAt,
+  };
+}
+
+// v4's default cutoff; v5 would default to 0.3.
+const SEARCH_THRESHOLD = 0.6;
 
 function normalizeStatus(s: string): DocStatus {
   if (s === "done") return "done";
@@ -88,20 +101,38 @@ export interface SupermemoryVolumeOptions {
 
 export class SupermemoryVolume {
   readonly client: Supermemory;
-  readonly containerTag: string;
+  readonly namespace: string;
   readonly pathIndex: PathIndex;
   readonly cache: SessionCache;
   private allPathsCache: { paths: string[]; at: number } | null = null;
   private lastConfiguredPaths: string | null = null;
+  private pendingMemoryPaths: string[] | null = null;
   private static readonly ALL_PATHS_TTL_MS = 60_000;
   private static readonly ALL_PATHS_HARD_CAP = 5000;
   static readonly PROFILE_PATH = "/profile.md";
 
-  constructor(client: Supermemory, containerTag: string, options: SupermemoryVolumeOptions = {}) {
+  constructor(client: Supermemory, namespace: string, options: SupermemoryVolumeOptions = {}) {
     this.client = client;
-    this.containerTag = containerTag;
+    this.namespace = namespace;
     this.pathIndex = options.pathIndex ?? new PathIndex();
     this.cache = options.cache ?? new SessionCache(options.cacheOptions);
+  }
+
+  private async listDocuments(params: Record<string, unknown>) {
+    const response = await this.client.list(
+      this.namespace,
+      "documents",
+      {
+        page: params.page as number,
+        limit: params.limit as number,
+        include: { content: params.includeContent === true, memoryCount: false },
+      },
+      {
+        additionalBodyParameters:
+          params.filepath === undefined ? {} : { filepath: params.filepath },
+      },
+    );
+    return { memories: response.documents.map(documentWithPath), pagination: response.pagination };
   }
 
   private async *iterContainer(
@@ -111,15 +142,12 @@ export class SupermemoryVolume {
     const includeContent = opts.includeContent ?? false;
     while (true) {
       const params: Record<string, unknown> = {
-        containerTags: [this.containerTag],
         limit: 100,
         page,
         includeContent,
       };
       if (opts.filepath !== undefined) params.filepath = opts.filepath;
-      const resp = await this.client.documents.list(
-        params as Parameters<typeof this.client.documents.list>[0],
-      );
+      const resp = await this.listDocuments(params);
       for (const m of resp.memories ?? []) yield m as MemoryWithPath;
       const total = resp.pagination?.totalPages ?? 1;
       if (page >= total) break;
@@ -131,11 +159,9 @@ export class SupermemoryVolume {
     const cached = this.pathIndex.resolve(path);
     if (cached) return cached;
     try {
-      const resp = await this.client.documents.list({
-        containerTags: [this.containerTag],
+      const resp = await this.listDocuments({
         limit: 1,
         page: 1,
-        // @ts-expect-error filepath not in DocumentListParams typing yet (wire accepts it; exact match without trailing slash)
         filepath: path,
       });
       const m = resp.memories?.[0] as MemoryWithPath | undefined;
@@ -165,33 +191,50 @@ export class SupermemoryVolume {
     }
     assertWritable({ path, intent: "addDoc", pathIndex: this.pathIndex });
 
-    const existing = this.pathIndex.resolve(path);
-    let id: string;
-    let serverStatus: string;
+    let existing = this.pathIndex.resolve(path);
+    let created = false;
+    let id = "";
+    let serverStatus = "unknown";
 
     try {
+      if (!existing) {
+        const taskType = this.pendingTaskType(path);
+        try {
+          const resp = await this.client.add(
+            this.namespace,
+            {
+              content,
+              id: crypto.randomUUID(),
+              ...(taskType ? { taskType } : {}),
+            },
+            { additionalBodyParameters: { filepath: path } },
+          );
+          id = resp.id;
+          serverStatus = resp.status;
+          created = true;
+        } catch (err) {
+          // 409 on create: a document already exists at this path, so overwrite it.
+          if ((err as { statusCode?: number }).statusCode !== 409) throw err;
+          existing = await this.lookupDocId(path);
+          if (!existing) throw err;
+        }
+      }
       if (existing) {
-        const resp = await this.client.documents.update(existing, {
-          content,
-          containerTag: this.containerTag,
-          // @ts-expect-error filepath not in DocumentUpdateParams typing yet
-          filepath: path,
-        });
+        const resp = await this.client.documents.update(
+          this.namespace,
+          existing,
+          {
+            content,
+          },
+          { additionalBodyParameters: { filepath: path } },
+        );
         id = resp.id ?? existing;
         serverStatus = resp.status ?? "unknown";
-      } else {
-        const resp = await this.client.documents.add({
-          content,
-          containerTag: this.containerTag,
-          // @ts-expect-error filepath not in DocumentAddParams typing yet
-          filepath: path,
-        });
-        id = resp.id;
-        serverStatus = resp.status;
       }
     } catch (err) {
       throw eio(`addDoc(${path}): ${(err as Error).message}`);
     }
+    if (created) await this.applyPendingMemoryPaths();
 
     const status = normalizeStatus(serverStatus);
     this.pathIndex.insert(path, id);
@@ -218,12 +261,10 @@ export class SupermemoryVolume {
 
     let resp: { memories?: MemoryWithPath[] };
     try {
-      resp = await this.client.documents.list({
-        containerTags: [this.containerTag],
+      resp = await this.listDocuments({
         limit: 1,
         page: 1,
         includeContent: true,
-        // @ts-expect-error filepath not in DocumentListParams typing yet (wire accepts it)
         filepath: path,
       });
     } catch (err) {
@@ -248,7 +289,10 @@ export class SupermemoryVolume {
     }
 
     if (m.id) this.pathIndex.insert(path, m.id);
-    this.cache.set(path, content, status);
+    // content is null while a document is still processing; not cached.
+    if (typeof m.content === "string" || status === "failed") {
+      this.cache.set(path, content, status);
+    }
     return errorReason ? { id: m.id, content, status, errorReason } : { id: m.id, content, status };
   }
 
@@ -257,9 +301,17 @@ export class SupermemoryVolume {
     if (!docId) return;
 
     try {
-      await this.client.documents.delete(docId);
+      const result = await this.client.documents.delete(this.namespace, { ids: [docId] });
+      if (result.errors.length > 0) {
+        if (result.errors.every((error) => error.error === "Document not found")) {
+          this.pathIndex.remove(path);
+          this.cache.delete(path);
+          return;
+        }
+        throw Object.assign(ebusy(path), { statusCode: 409 });
+      }
     } catch (err) {
-      const status = (err as { status?: number }).status;
+      const status = (err as { statusCode?: number }).statusCode;
       if (status === 409) throw ebusy(path);
       if (status === 404) {
         this.pathIndex.remove(path);
@@ -274,38 +326,7 @@ export class SupermemoryVolume {
   }
 
   async removeByPrefix(prefix: string): Promise<RemoveByPrefixResult> {
-    const filterArg = this.filterArgFor(prefix, false);
-    if (filterArg === undefined) {
-      // Empty prefix would also wipe filepath-NULL docs; iterate so we only touch the ones we model.
-      return this.removeByPrefixViaList(prefix);
-    }
-
-    let deleted = 0;
-    const errors: Error[] = [];
-    try {
-      const resp = await this.client.documents.deleteBulk({
-        containerTags: [this.containerTag],
-        // @ts-expect-error filepath not in DocumentDeleteBulkParams typing yet (wire accepts it)
-        filepath: filterArg,
-      });
-      deleted = resp.deletedCount ?? 0;
-      for (const e of resp.errors ?? []) {
-        errors.push(new Error(`${e.id}: ${e.error}`));
-      }
-    } catch (err) {
-      errors.push(new Error(`removeByPrefix(${prefix}): ${(err as Error).message}`));
-      return { deleted, errors };
-    }
-
-    for (const p of this.pathIndex.paths()) {
-      if (p.startsWith(prefix)) {
-        this.pathIndex.remove(p);
-        this.cache.delete(p);
-      }
-    }
-    this.evictSyntheticUnder(prefix);
-
-    return { deleted, errors };
+    return this.removeByPrefixViaList(this.filterArgFor(prefix, false) ?? prefix);
   }
 
   private evictSyntheticUnder(prefix: string): void {
@@ -319,36 +340,42 @@ export class SupermemoryVolume {
 
   private async removeByPrefixViaList(prefix: string): Promise<RemoveByPrefixResult> {
     const matches: Array<{ id: string; filepath: string }> = [];
-    for await (const m of this.iterContainer({ includeContent: false })) {
+    for await (const m of this.iterContainer({
+      ...(prefix === "" ? {} : { filepath: prefix }),
+      includeContent: false,
+    })) {
       if (typeof m.filepath === "string" && m.filepath.startsWith(prefix)) {
         matches.push({ id: m.id, filepath: m.filepath });
       }
     }
-    if (matches.length === 0) return { deleted: 0, errors: [] };
     let deleted = 0;
     const errors: Error[] = [];
+    const failedIds = new Set<string>();
     for (let i = 0; i < matches.length; i += 100) {
       const batch = matches.slice(i, i + 100);
       try {
-        const resp = await this.client.documents.deleteBulk({ ids: batch.map((m) => m.id) });
-        deleted += resp.deletedCount ?? 0;
-        for (const e of resp.errors ?? []) {
+        const resp = await this.client.documents.delete(this.namespace, {
+          ids: batch.map((m) => m.id),
+        });
+        deleted += resp.count;
+        for (const e of resp.errors.filter((error) => error.error !== "Document not found")) {
+          failedIds.add(e.id);
           errors.push(new Error(`${e.id}: ${e.error}`));
         }
       } catch (err) {
         const msg = (err as Error).message;
-        for (const m of batch) errors.push(new Error(`${m.id}: ${msg}`));
+        for (const m of batch) {
+          failedIds.add(m.id);
+          errors.push(new Error(`${m.id}: ${msg}`));
+        }
       }
     }
-    const erredIds = new Set<string>();
-    for (const e of errors) {
-      const id = e.message.split(":")[0]?.trim();
-      if (id) erredIds.add(id);
-    }
-    for (const m of matches) {
-      if (!erredIds.has(m.id)) {
-        this.pathIndex.remove(m.filepath);
-        this.cache.delete(m.filepath);
+    // The listing was complete, so anything else held under the prefix is gone too.
+    const failed = new Set(matches.filter((m) => failedIds.has(m.id)).map((m) => m.filepath));
+    for (const path of [...matches.map((m) => m.filepath), ...this.pathIndex.paths()]) {
+      if (path.startsWith(prefix) && !failed.has(path)) {
+        this.pathIndex.remove(path);
+        this.cache.delete(path);
       }
     }
     if (errors.length === 0) this.evictSyntheticUnder(prefix);
@@ -363,13 +390,14 @@ export class SupermemoryVolume {
 
     // PATCH with filepath only (no content) renames; PATCH with content silently ignores filepath.
     try {
-      await this.client.documents.update(docId, {
-        containerTag: this.containerTag,
-        // @ts-expect-error filepath not in DocumentUpdateParams typing yet
-        filepath: to,
-      });
+      await this.client.documents.update(
+        this.namespace,
+        docId,
+        {},
+        { additionalBodyParameters: { filepath: to } },
+      );
     } catch (err) {
-      const status = (err as { status?: number }).status;
+      const status = (err as { statusCode?: number }).statusCode;
       if (status === 404) {
         this.pathIndex.remove(from);
         this.cache.delete(from);
@@ -427,7 +455,7 @@ export class SupermemoryVolume {
       this.pathIndex.insert(m.filepath, m.id);
       if (paths.length > SupermemoryVolume.ALL_PATHS_HARD_CAP) {
         throw eio(
-          `listAllPaths exceeded ${SupermemoryVolume.ALL_PATHS_HARD_CAP} docs in container '${this.containerTag}'`,
+          `listAllPaths exceeded ${SupermemoryVolume.ALL_PATHS_HARD_CAP} docs in namespace '${this.namespace}'`,
         );
       }
     }
@@ -465,12 +493,10 @@ export class SupermemoryVolume {
 
     let resp: { memories?: MemoryWithPath[] };
     try {
-      resp = await this.client.documents.list({
-        containerTags: [this.containerTag],
+      resp = await this.listDocuments({
         limit: 1,
         page: 1,
         includeContent: true,
-        // @ts-expect-error filepath not in DocumentListParams typing yet (wire accepts it)
         filepath: path,
       });
     } catch (err) {
@@ -486,7 +512,7 @@ export class SupermemoryVolume {
     const status = normalizeStatus(m.status ?? "unknown");
     const rawContent = m.content ?? "";
     if (m.id) this.pathIndex.insert(path, m.id);
-    this.cache.set(path, rawContent, status);
+    if (typeof m.content === "string") this.cache.set(path, rawContent, status);
     return {
       id: m.id,
       isFile: true,
@@ -573,14 +599,19 @@ export class SupermemoryVolume {
   async search(params: SearchParams): Promise<SearchResp> {
     let resp: { results?: unknown[] };
     try {
-      const body: SearchMemoriesParams & { filepath?: string } = {
-        q: params.q,
-        containerTag: this.containerTag,
-        searchMode: "hybrid",
-        include: { documents: true },
-      };
-      if (params.filepath !== undefined) body.filepath = params.filepath;
-      resp = await this.client.search.memories(body);
+      resp = await this.client.search(
+        this.namespace,
+        {
+          query: params.q,
+          searchMode: "hybrid",
+          threshold: SEARCH_THRESHOLD,
+          include: { documents: true },
+        },
+        {
+          additionalBodyParameters:
+            params.filepath === undefined ? {} : { filepath: params.filepath },
+        },
+      );
     } catch (err) {
       throw eio(`search(${params.q}): ${(err as Error).message}`);
     }
@@ -592,13 +623,13 @@ export class SupermemoryVolume {
         memory?: string;
         chunk?: string;
         similarity?: number;
-        filepath?: string | null;
-        documents?: Array<{ id?: string; documentId?: string }>;
+        system: { filepath?: string | null };
+        included?: { document?: { id: string } };
       };
-      const docId = rec.documents?.[0]?.id ?? rec.documents?.[0]?.documentId ?? rec.id;
+      const docId = rec.included?.document?.id ?? rec.id;
       // Old containers return a null filepath; reverse-lookup via PathIndex covers that.
       const filepath =
-        (typeof rec.filepath === "string" ? rec.filepath : undefined) ??
+        (typeof rec.system.filepath === "string" ? rec.system.filepath : undefined) ??
         (docId ? (this.pathIndex.findPath(docId) ?? undefined) : undefined);
       if (params.filepath) {
         const wantsPrefix = params.filepath.endsWith("/");
@@ -626,7 +657,7 @@ export class SupermemoryVolume {
 
     let resp: ProfileResponse;
     try {
-      resp = await this.client.profile({ containerTag: this.containerTag });
+      resp = await this.client.profile(this.namespace);
     } catch (err) {
       throw eio(`profile: ${(err as Error).message}`);
     }
@@ -639,18 +670,52 @@ export class SupermemoryVolume {
     return path === SupermemoryVolume.PROFILE_PATH;
   }
 
+  /** Set which paths produce memories; held back until the namespace exists. */
   async configureMemoryPaths(paths: string[]): Promise<void> {
     const key = JSON.stringify(paths);
-    if (this.lastConfiguredPaths === key) return;
+    if (this.lastConfiguredPaths === key && this.pendingMemoryPaths === null) return;
 
     try {
-      await this.client.patch(`/v3/container-tags/${encodeURIComponent(this.containerTag)}`, {
-        body: { memoryFilesystemPaths: paths },
-      });
+      await this.sendMemoryPaths(paths);
     } catch (err) {
+      if ((err as { statusCode?: number }).statusCode === 404) {
+        this.pendingMemoryPaths = [...paths];
+        this.lastConfiguredPaths = key;
+        return;
+      }
       throw eio(`configureMemoryPaths: ${(err as Error).message}`);
     }
+    this.pendingMemoryPaths = null;
     this.lastConfiguredPaths = key;
+  }
+
+  private async sendMemoryPaths(paths: string[]): Promise<void> {
+    await this.client.namespaces.update(
+      this.namespace,
+      {},
+      {
+        additionalBodyParameters: { memoryFilesystemPaths: paths },
+      },
+    );
+  }
+
+  private async applyPendingMemoryPaths(): Promise<void> {
+    const paths = this.pendingMemoryPaths;
+    if (paths === null) return;
+    try {
+      await this.sendMemoryPaths(paths);
+      if (this.pendingMemoryPaths === paths) this.pendingMemoryPaths = null;
+    } catch {
+      // Still pending; the next new file tries again.
+    }
+  }
+
+  /** Mirrors the server: a path ending in `/` is a folder prefix, anything else an exact file. */
+  private pendingTaskType(path: string): "memory" | "superrag" | undefined {
+    const paths = this.pendingMemoryPaths;
+    if (paths === null) return undefined;
+    const matches = paths.some((p) => (p.endsWith("/") ? path.startsWith(p) : path === p));
+    return matches ? "memory" : "superrag";
   }
 }
 
@@ -669,11 +734,11 @@ export function formatProfile(resp: ProfileResponse): string {
   const parts: string[] = [PROFILE_HEADER];
   if (staticItems.length > 0) {
     parts.push("\n## Core Knowledge\n");
-    for (const item of staticItems) parts.push(`- ${item}\n`);
+    for (const item of staticItems) parts.push(`- ${item.memory}\n`);
   }
   if (dynamicItems.length > 0) {
     parts.push("\n## Recent Context\n");
-    for (const item of dynamicItems) parts.push(`- ${item}\n`);
+    for (const item of dynamicItems) parts.push(`- ${item.memory}\n`);
   }
   return parts.join("");
 }

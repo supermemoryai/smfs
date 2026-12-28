@@ -21,12 +21,12 @@ pub fn cache_dir() -> PathBuf {
         })
 }
 
-pub fn cache_db_path(org_id: &str, container_tag: &str) -> PathBuf {
-    cache_dir().join(org_id).join(format!("{container_tag}.db"))
+pub fn cache_db_path(org_id: &str, namespace: &str) -> PathBuf {
+    cache_dir().join(org_id).join(format!("{namespace}.db"))
 }
 
-pub fn legacy_cache_db_path(container_tag: &str) -> PathBuf {
-    cache_dir().join(format!("{container_tag}.db"))
+pub fn legacy_cache_db_path(namespace: &str) -> PathBuf {
+    cache_dir().join(format!("{namespace}.db"))
 }
 
 /// Path to the daemon log file.
@@ -39,20 +39,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_db_path_contains_org_and_tag() {
-        let path = cache_db_path("org123", "my-tag");
+    fn cache_db_path_contains_org_and_namespace() {
+        let path = cache_db_path("org123", "my-namespace");
         let s = path.to_str().unwrap();
         assert!(s.contains("org123"));
-        assert!(s.contains("my-tag.db"));
+        assert!(s.contains("my-namespace.db"));
     }
 
     #[test]
-    fn cache_db_path_different_orgs_differ_for_same_tag() {
+    fn cache_db_path_different_orgs_differ_for_same_namespace() {
         assert_ne!(cache_db_path("orgA", "work"), cache_db_path("orgB", "work"));
     }
 
     #[test]
-    fn cache_db_path_different_tags_differ() {
+    fn cache_db_path_different_namespaces_differ() {
         assert_ne!(cache_db_path("org", "a"), cache_db_path("org", "b"));
     }
 }

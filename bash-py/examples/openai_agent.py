@@ -18,7 +18,7 @@ from openai import AsyncOpenAI
 
 from supermemory_bash import create_bash
 
-CONTAINER_TAG = os.environ.get("CONTAINER_TAG", "user_42")
+NAMESPACE = os.environ.get("NAMESPACE", "user_42")
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o")
 PROMPT = os.environ.get(
     "PROMPT",
@@ -29,7 +29,7 @@ PROMPT = os.environ.get(
 async def run_agent(user_message: str) -> str:
     result = await create_bash(
         api_key=os.environ["SUPERMEMORY_API_KEY"],
-        container_tag=CONTAINER_TAG,
+        namespace=NAMESPACE,
     )
     bash = result.bash
 

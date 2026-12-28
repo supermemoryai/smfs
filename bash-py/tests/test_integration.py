@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(
 from supermemory_bash import create_bash
 from supermemory_bash._volume import SupermemoryVolume
 
-CONTAINER_TAG = f"bash_integ_py_{int(time.time())}_{secrets.token_hex(3)}"
+NAMESPACE = f"bash_integ_py_{int(time.time())}_{secrets.token_hex(3)}"
 
 SEED_FILES = [
     ("/todo.md", "- [ ] write the report\n- [ ] review pull requests\n- [x] respond to mom\n"),
@@ -53,8 +53,10 @@ async def wait_terminal(volume: SupermemoryVolume, doc_id: str, max_s: float = 3
     start = time.monotonic()
     while time.monotonic() - start < max_s:
         try:
-            got = await volume.client._request("GET", f"/v3/documents/{doc_id}")
-            status = got.get("status")
+            got = await volume.client._request(
+                "GET", volume.client._path(volume.namespace, f"/document/{doc_id}")
+            )
+            status = got["system"]["status"]
             if status in ("done", "failed"):
                 return status
         except Exception:
@@ -66,8 +68,8 @@ async def wait_terminal(volume: SupermemoryVolume, doc_id: str, max_s: float = 3
 @pytest.fixture(scope="module")
 async def session():
     api_key = os.environ["SUPERMEMORY_API_KEY"]
-    print(f"\n[integration] container: {CONTAINER_TAG}")
-    res = await create_bash(api_key=api_key, container_tag=CONTAINER_TAG, eager_load=True, eager_content=True)
+    print(f"\n[integration] namespace: {NAMESPACE}")
+    res = await create_bash(api_key=api_key, namespace=NAMESPACE, eager_load=True, eager_content=True)
     bash, vol = res.bash, res.volume
     await vol.remove_by_prefix("/")
     for path, content in SEED_FILES:
@@ -203,11 +205,18 @@ async def test_mv_keeps_doc_id_stable(session):
 
 
 async def test_cp_copies_file(session):
-    bash, _ = session
+    bash, vol = session
     r1 = await bash.exec("cp /todo.md /todo-backup.md")
     assert r1.exit_code == 0
     r2 = await bash.exec("cat /todo-backup.md")
     assert "write the report" in r2.stdout
+    source_id = vol.path_index.resolve("/todo.md")
+    copied_id = vol.path_index.resolve("/todo-backup.md")
+    assert source_id and copied_id and source_id != copied_id
+    copied = await vol.client._request(
+        "GET", vol.client._path(vol.namespace, f"/document/{copied_id}")
+    )
+    assert copied["system"]["filepath"] == "/todo-backup.md"
 
 
 async def test_mkdir_p_creates_nested_dirs(session):

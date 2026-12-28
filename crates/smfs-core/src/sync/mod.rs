@@ -1,8 +1,8 @@
 //! Background sync engine.
 //!
-//! Four loops:
+//! The loops:
 //!
-//! - **Loop A — delta pull.** Every ~30s, walk `/v3/documents/list` sorted by
+//! - **Loop A — delta pull.** Every ~30s, walk `/ns/{namespace}/list/documents` sorted by
 //!   `updatedAt desc` and reconcile anything newer than our watermark into
 //!   the local cache.
 //! - **Loop C — deletion scan.** Every ~5min, diff the full remote ID set
@@ -11,9 +11,11 @@
 //! - **Loop D — push worker.** Claims queued push jobs from `push_queue`
 //!   and sends them; coalesces rapid writes to at most 2 server requests
 //!   per filepath (one inflight + one pending).
-//! - **Loop E — inflight poller.** Polls `GET /v3/documents/:id` for docs
+//! - **Loop E — inflight poller.** Polls `GET /ns/{namespace}/document/{id}` for docs
 //!   whose server-side processing hasn't flipped to `done` yet; updates
 //!   `mirrored_updated_at` and emits INFO/WARN/STOP tiers when stuck.
+//! - **Loop G — download worker.** Fetches binaries a pull left behind and
+//!   retries downloads that failed.
 
 pub mod pull;
 pub mod push;
@@ -128,6 +130,14 @@ impl SyncEngine {
                 crate::cache::hydration::run_hydration_worker(fs_f, sd_f).await;
             });
         }
+
+        // Loop G — download worker. Always on: with `--no-sync` it finishes
+        // the downloads the initial pull left behind.
+        let fs_g = fs.clone();
+        let sd_g = shutdown.clone();
+        set.spawn(async move {
+            pull::run_download_worker(fs_g, sd_g).await;
+        });
 
         let fs_d = fs.clone();
         let sd_d = shutdown.clone();

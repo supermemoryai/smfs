@@ -1,6 +1,6 @@
 # @supermemory/bash
 
-A virtual bash environment for AI agents, backed by your [Supermemory](https://supermemory.ai) container. Files persist across sessions, and a built-in `sgrep` command does semantic search across the entire filesystem.
+A virtual bash environment for AI agents, backed by your [Supermemory](https://supermemory.ai) namespace. Files persist across sessions, and a built-in `sgrep` command does semantic search across the entire filesystem.
 
 ## Contents
 
@@ -28,7 +28,7 @@ import { createBash } from "@supermemory/bash";
 
 const { bash, toolDescription } = await createBash({
   apiKey: process.env.SUPERMEMORY_API_KEY!,
-  containerTag: "user_42",
+  namespace: "user_42",
 });
 
 // Run any shell command:
@@ -39,7 +39,7 @@ console.log(r.stdout);  // "hello\n"
 const r2 = await bash.exec("cat /a.md");
 console.log(r2.stdout);  // "hello\n"
 
-// Semantic search across the whole container:
+// Semantic search across the whole namespace:
 const r3 = await bash.exec("sgrep 'authentication tokens'");
 console.log(r3.stdout);
 // /work/auth.md:OAuth implementation handles token refresh and session management.
@@ -55,7 +55,7 @@ The same string is also exported as the named constant `TOOL_DESCRIPTION` if you
 The agent gets:
 
 - All standard shell commands: `cat`, `ls`, `mkdir`, `rm`, `mv`, `cp`, `grep`, `head`, `tail`, `wc`, `sed`, `awk`, pipes, redirects, conditionals, loops.
-- A custom `sgrep` command for semantic search across every file in the container.
+- A custom `sgrep` command for semantic search across every file in the namespace.
 - Files persist: writes are durable, reads work across sessions.
 
 ### Vercel AI SDK
@@ -68,7 +68,7 @@ import { createBash } from "@supermemory/bash";
 
 const { bash, toolDescription } = await createBash({
   apiKey: process.env.SUPERMEMORY_API_KEY!,
-  containerTag: "user_42",
+  namespace: "user_42",
 });
 
 const result = await generateText({
@@ -93,7 +93,7 @@ import { createBash } from "@supermemory/bash";
 
 const { bash, toolDescription } = await createBash({
   apiKey: process.env.SUPERMEMORY_API_KEY!,
-  containerTag: "user_42",
+  namespace: "user_42",
 });
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
@@ -116,7 +116,7 @@ const response = await client.messages.create({
 ```typescript
 createBash({
   apiKey: string,
-  containerTag: string,         // one container per user / project
+  namespace: string,         // one namespace per user / project
   baseURL?: string,             // SDK override
   eagerLoad?: boolean,          // default: true (warm pathIndex at construction)
   eagerContent?: boolean,       // default: true (also warm content cache)
@@ -128,7 +128,7 @@ createBash({
 });
 ```
 
-For very large containers (10k+ docs), set `eagerContent: false` to skip the content warm and pay HTTP per `cat`. Path resolution stays warm.
+For very large namespaces (10k+ docs), set `eagerContent: false` to skip the content warm and pay HTTP per `cat`. Path resolution stays warm.
 
 `cacheTtlMs` controls how long the in-memory content cache trusts itself. The default (2.5 min) assumes other writers exist (other agent sessions, dashboard uploads, webhooks). Single-writer apps can pass `null` for max speed.
 
@@ -141,3 +141,18 @@ For very large containers (10k+ docs), set `eagerContent: false` to skip the con
 ## License
 
 MIT
+
+## API v5 upgrade
+
+Use `supermemory` 5.x with this checkout. This release is breaking: `createBash`
+takes `namespace` and no longer accepts `containerTag`, and `SupermemoryVolume`
+exposes `namespace` instead of `containerTag`. Rename the option and keep the
+same value; the positional `SupermemoryVolume(client, namespace)` constructor is
+unchanged. Existing `baseURL` options are forwarded to the v5 SDK as `baseUrl`.
+
+Keep your existing namespace value to retain access to the same documents.
+Lists read `documents` and `system` fields, search reads `included.document`, and
+profiles render each returned memory's text. Filesystem paths and memory-path
+settings use the API's hidden filesystem fields through SDK request extensions.
+Prefix deletion snapshots IDs before deletion and reports partial failures;
+it never sends the removed filepath bulk-delete request.

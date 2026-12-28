@@ -8,16 +8,16 @@
 //! thing that mutates sync-state fields (added in M7–M8).
 
 pub(crate) mod db;
+pub(crate) mod downloads;
 mod file;
 mod fs;
 pub mod hydration;
 pub mod profile;
 
 pub use db::{is_macos_noise_path, Db, DEFAULT_CHUNK_SIZE, DENTRY_CACHE_MAX, ROOT_INO};
+pub(crate) use file::MAX_FILE_SIZE;
 pub use fs::{ReconcileOutcome, SupermemoryFs};
 pub use hydration::{HydrationKey, HydrationScheduler};
-
-pub(crate) use fs::parse_iso_to_ms;
 
 #[cfg(test)]
 mod tests;

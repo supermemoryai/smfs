@@ -41,7 +41,7 @@ __all__ = [
 @dataclass
 class CreateBashOptions:
     api_key: str
-    container_tag: str
+    namespace: str
     base_url: str | None = None
     eager_load: bool = True
     eager_content: bool = True
@@ -61,7 +61,7 @@ class CreateBashResult:
 
 async def create_bash(
     api_key: str,
-    container_tag: str,
+    namespace: str,
     *,
     base_url: str | None = None,
     eager_load: bool = True,
@@ -70,8 +70,11 @@ async def create_bash(
     env: dict[str, str] | None = None,
     cache_ttl_ms: int | None = 150_000,
 ) -> CreateBashResult:
+    """Create a virtual bash environment backed by one Supermemory namespace."""
+    if not namespace:
+        raise ValueError("namespace is required")
     client = SupermemoryClient(api_key, base_url=base_url)
-    volume = SupermemoryVolume(client, container_tag, cache_ttl_ms=cache_ttl_ms)
+    volume = SupermemoryVolume(client, namespace, cache_ttl_ms=cache_ttl_ms)
 
     async def warm() -> None:
         await volume.list_by_prefix("/", with_content=eager_content)

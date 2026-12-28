@@ -11,7 +11,7 @@ use smfs_core::daemon::protocol::{Request, Response};
 
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Mountpoint or tag to unmount. If omitted, resolves via the nearest
+    /// Mountpoint or namespace to unmount. If omitted, resolves via the nearest
     /// `.smfs` marker walking up from the current directory.
     pub target: Option<String>,
 
@@ -22,12 +22,12 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    // Resolve tag + optional mountpoint path.
-    let (tag, mount_path) = resolve(args.target)?;
+    // Resolve namespace + optional mountpoint path.
+    let (namespace, mount_path) = resolve(args.target)?;
 
     // Send the Unmount request. If the socket doesn't exist the daemon is
     // already gone — fall back to umount-by-path if we know one.
-    match send_request(&tag, Request::Unmount).await {
+    match send_request(&namespace, Request::Unmount).await {
         Ok(Response::UnmountAck) => {}
         Ok(Response::Error { message }) => anyhow::bail!("daemon error: {message}"),
         Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
@@ -43,7 +43,7 @@ pub async fn run(args: Args) -> Result<()> {
     // Poll the pid file for process exit (bounded).
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
-        if let Some(pid) = smfs_core::daemon::read_pid(&tag) {
+        if let Some(pid) = smfs_core::daemon::read_pid(&namespace) {
             if !smfs_core::daemon::pid_alive(pid) {
                 break;
             }
@@ -61,11 +61,11 @@ pub async fn run(args: Args) -> Result<()> {
         }
     }
 
-    println!("unmounted '{tag}'");
+    println!("unmounted '{namespace}'");
 
     // Best-effort: remove the path-scoped hint we installed at mount time.
     // Failures here must NEVER fail the unmount.
-    match smfs_core::agent_hint::uninstall(&tag) {
+    match smfs_core::agent_hint::uninstall(&namespace) {
         Ok(written) if !written.is_empty() => {
             let names: Vec<String> = written.iter().map(|p| friendly_path(p)).collect();
             eprintln!("✓ Removed hint from {}", names.join(", "));
@@ -90,7 +90,7 @@ fn looks_like_path(s: &str) -> bool {
     s == "." || s == ".." || s.contains('/')
 }
 
-/// Resolve a tag + mountpoint from the CLI target (path | tag | none).
+/// Resolve a namespace + mountpoint from the CLI target (path | namespace | none).
 fn resolve(target: Option<String>) -> Result<(String, Option<PathBuf>)> {
     if let Some(t) = target.as_deref() {
         if looks_like_path(t) {
@@ -99,14 +99,14 @@ fn resolve(target: Option<String>) -> Result<(String, Option<PathBuf>)> {
             let marker = super::marker::read_smfs_marker_for_path(&canon).with_context(|| {
                 format!("no .smfs marker found at or above {}", canon.display())
             })?;
-            return Ok((marker.tag, Some(canon)));
+            return Ok((marker.namespace, Some(canon)));
         }
         return Ok((t.to_string(), None));
     }
     let marker = super::marker::read_smfs_marker()
         .context("no target given and no .smfs marker found in cwd ancestors")?;
     let mp = marker.mount_path.as_deref().map(PathBuf::from);
-    Ok((marker.tag, mp))
+    Ok((marker.namespace, mp))
 }
 
 fn force_umount(path: &Path) {

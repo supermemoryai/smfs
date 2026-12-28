@@ -10,9 +10,9 @@ use smfs_core::daemon;
 
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Container tag whose log to read. Defaults to the nearest `.smfs`
-    /// marker's tag.
-    pub tag: Option<String>,
+    /// Namespace whose log to read. Defaults to the nearest `.smfs`
+    /// marker's namespace.
+    pub namespace: Option<String>,
 
     /// Follow the log like `tail -f`.
     #[arg(short = 'f', long)]
@@ -24,10 +24,10 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let tag = super::status::resolve_tag(args.tag)?;
-    let path = daemon::log_path(&tag);
+    let namespace = super::status::resolve_namespace(args.namespace)?;
+    let path = daemon::log_path(&namespace);
     if !path.exists() {
-        anyhow::bail!("no log at {} (tag running?)", path.display());
+        anyhow::bail!("no log at {} (is the namespace mounted?)", path.display());
     }
 
     let mut file =

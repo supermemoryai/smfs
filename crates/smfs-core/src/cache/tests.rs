@@ -484,12 +484,10 @@ fn doc_with(id: &str, filepath: &str, type_: &str, content: &str, status: &str) 
     Document {
         id: id.to_string(),
         filepath: Some(filepath.to_string()),
-        custom_id: None,
         title: None,
         summary: None,
         content: Some(content.to_string()),
         status: status.to_string(),
-        container_tags: None,
         created_at: "2026-01-01T00:00:00.000Z".to_string(),
         updated_at: "2026-01-01T00:00:00.000Z".to_string(),
         metadata: None,
@@ -712,7 +710,7 @@ async fn test_lookup_burst_does_not_block_on_api() {
     let api = Arc::new(crate::api::ApiClient::new(
         "http://127.0.0.1:1",
         "test-key",
-        "test-tag",
+        "test-namespace",
     ));
     let db = Arc::new(super::db::Db::open_in_memory().unwrap());
     let fs = Arc::new(SupermemoryFs::with_api(db, api));
@@ -751,7 +749,7 @@ async fn test_readdir_on_empty_dir_does_not_block_on_api() {
     let api = Arc::new(crate::api::ApiClient::new(
         "http://127.0.0.1:1",
         "test-key",
-        "test-tag",
+        "test-namespace",
     ));
     let db = Arc::new(super::db::Db::open_in_memory().unwrap());
     let fs = Arc::new(SupermemoryFs::with_api(db, api));

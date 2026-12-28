@@ -18,7 +18,7 @@ from supermemory_bash import create_bash
 async def run_agent(user_message: str) -> str:
     result = await create_bash(
         api_key=os.environ["SUPERMEMORY_API_KEY"],
-        container_tag="sm_project_default",
+        namespace="sm_project_default",
     )
     bash = result.bash
 

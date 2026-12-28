@@ -20,12 +20,14 @@ use smfs_core::cache::{Db, SupermemoryFs};
 use smfs_core::daemon;
 use smfs_core::mount::{mount_fs, MountBackend, MountOpts};
 
+const PULL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Config needed to run the daemon body — subset of `mount::Args` that
 /// drives behavior. Built once by `mount::run` and passed through either
 /// an inline call (foreground) or a re-exec into `daemon-inner`.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    pub container_tag: String,
+    pub namespace: String,
     pub mount_path: PathBuf,
     pub backend: MountBackend,
     pub api_key: String,
@@ -41,7 +43,7 @@ pub struct DaemonConfig {
 }
 
 pub async fn run(cfg: DaemonConfig) -> Result<()> {
-    let mut startup = StartupReporter::new(&cfg.container_tag);
+    let mut startup = StartupReporter::new(&cfg.namespace);
     startup.report("creating_mountpoint", "preparing mountpoint")?;
 
     let created_dir = !cfg.mount_path.exists();
@@ -71,14 +73,14 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     {
         use super::marker::{format_marker, parse_all_markers, SmfsMarker};
         let new_entry = SmfsMarker {
-            tag: cfg.container_tag.clone(),
+            namespace: cfg.namespace.clone(),
             api_url: cfg.api_url.clone(),
             mount_path: Some(cfg.mount_path.display().to_string()),
         };
         let content = if marker_path.exists() {
             let existing = std::fs::read_to_string(&marker_path).unwrap_or_default();
             let mut entries = parse_all_markers(&existing);
-            entries.retain(|m| m.tag != cfg.container_tag);
+            entries.retain(|m| m.namespace != cfg.namespace);
             entries.push(new_entry);
             entries
                 .iter()
@@ -119,11 +121,11 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
                 )
             })?;
         startup.report("opening_cache", format!("opening cache for org {org_id}"))?;
-        let db_path = smfs_core::config::cache_db_path(org_id, &cfg.container_tag);
+        let db_path = smfs_core::config::cache_db_path(org_id, &cfg.namespace);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let legacy_path = smfs_core::config::legacy_cache_db_path(&cfg.container_tag);
+        let legacy_path = smfs_core::config::legacy_cache_db_path(&cfg.namespace);
         if legacy_path.exists() && legacy_path != db_path {
             let _ = std::fs::remove_file(&legacy_path);
             let _ = std::fs::remove_file(legacy_path.with_extension("db-wal"));
@@ -139,8 +141,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     };
 
     startup.report("configuring_api", "configuring API client")?;
-    let mut api_client =
-        smfs_core::api::ApiClient::new(&cfg.api_url, &cfg.api_key, &cfg.container_tag);
+    let mut api_client = smfs_core::api::ApiClient::new(&cfg.api_url, &cfg.api_key, &cfg.namespace);
     if let Some(uid) = session.as_ref().and_then(|s| s.user_id.clone()) {
         api_client = api_client.with_user_id(uid);
     }
@@ -158,7 +159,12 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect()
         };
-        api.update_memory_paths(paths).await?;
+        if !api.update_memory_paths(paths).await? {
+            eprintln!(
+                "namespace '{}' has no documents yet; memory paths will be stored with the first file written",
+                cfg.namespace
+            );
+        }
     }
 
     let fs = Arc::new(SupermemoryFs::with_api(db, api));
@@ -167,6 +173,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     fs.warm_profile().await;
 
     startup.report("initial_sync", "starting initial sync")?;
+    let mut last_pull_report = Instant::now();
     let pull_succeeded = match smfs_core::sync::SyncEngine::initial_pull_with_progress(
         &fs,
         |progress| match progress {
@@ -184,7 +191,9 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
                 }
             }
             smfs_core::sync::InitialPullProgress::Pull(progress) => {
-                if progress.reconciled == 1 || progress.reconciled % 100 == 0 {
+                let overdue = last_pull_report.elapsed() >= PULL_REPORT_INTERVAL;
+                if progress.reconciled == 1 || progress.reconciled % 100 == 0 || overdue {
+                    last_pull_report = Instant::now();
                     let _ = startup.report_counts(
                         "initial_sync",
                         format!(
@@ -261,7 +270,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     daemon::ensure_dirs().context("creating daemon state dirs")?;
     let ipc_shutdown_notify = Arc::new(Notify::new());
     let state = Arc::new(smfs_core::daemon::ipc::IpcState {
-        tag: cfg.container_tag.clone(),
+        namespace: cfg.namespace.clone(),
         mount_path: cfg.mount_path.display().to_string(),
         fs: fs.clone(),
         started_at: Instant::now(),
@@ -271,7 +280,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
         org_name: session_org_name,
         shutdown_notify: ipc_shutdown_notify.clone(),
     });
-    let socket_path = daemon::socket_path(&cfg.container_tag);
+    let socket_path = daemon::socket_path(&cfg.namespace);
     let ipc_shutdown_rx = shutdown_rx.clone();
     let ipc_socket = socket_path.clone();
     let ipc_handle = tokio::spawn(async move {
@@ -282,7 +291,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
 
     // Write our PID. Keep it alive for the life of the process; cleaned
     // up at the end of this function.
-    let pid_path = daemon::pid_path(&cfg.container_tag);
+    let pid_path = daemon::pid_path(&cfg.namespace);
     if let Some(parent) = pid_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -290,10 +299,10 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
     startup.report("ready", "filesystem mounted and IPC ready")?;
 
     eprintln!(
-        "supermemoryfs mounted at {} (backend: {}, tag: {})",
+        "supermemoryfs mounted at {} (backend: {}, namespace: {})",
         handle.mountpoint().display(),
         handle.backend(),
-        cfg.container_tag,
+        cfg.namespace,
     );
 
     // Wait for SIGTERM, SIGINT, or IPC `Unmount` request.
@@ -366,7 +375,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
         if let Ok(existing) = std::fs::read_to_string(&marker_path) {
             let remaining: Vec<_> = parse_all_markers(&existing)
                 .into_iter()
-                .filter(|m| m.tag != cfg.container_tag)
+                .filter(|m| m.namespace != cfg.namespace)
                 .collect();
             if remaining.is_empty() {
                 let _ = std::fs::remove_file(&marker_path);
@@ -382,12 +391,13 @@ pub async fn run(cfg: DaemonConfig) -> Result<()> {
             let _ = std::fs::remove_file(&marker_path);
         }
     }
-    let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_file(&socket_path);
-    let _ = std::fs::remove_file(daemon::startup_path(&cfg.container_tag));
+    let _ = std::fs::remove_file(daemon::startup_path(&cfg.namespace));
     if created_dir {
         let _ = std::fs::remove_dir(&cfg.mount_path);
     }
+    // Last: `smfs unmount` returns once the pid file is gone.
+    let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }
 

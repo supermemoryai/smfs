@@ -4,7 +4,7 @@
 //! debugging:
 //!
 //! ```text
-//! $ echo '{"cmd":"ping"}' | nc -U <sockets/tag.sock>
+//! $ echo '{"cmd":"ping"}' | nc -U <sockets/namespace.sock>
 //! {"type":"pong"}
 //! ```
 
@@ -24,7 +24,7 @@ pub enum Request {
 pub enum Response {
     Pong,
     Status {
-        tag: String,
+        namespace: String,
         mount_path: String,
         pid: u32,
         uptime_secs: u64,

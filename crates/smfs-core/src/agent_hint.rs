@@ -5,7 +5,7 @@
 //! Each `smfs mount` writes a delimited block scoped to the absolute mount
 //! path, telling Claude Code / Codex / Gemini CLI to use `smfs grep` when
 //! searching inside that path. `smfs unmount` removes the block. Multiple
-//! mounts coexist via per-tag delimiters; mount opportunistically sweeps
+//! mounts coexist via per-namespace delimiters; mount opportunistically sweeps
 //! orphan blocks left by daemons that crashed without unmounting.
 //!
 //! Why home-level rather than inside-mount: the agent's cwd may be the
@@ -36,20 +36,23 @@ pub struct Target {
     pub agent: &'static str,
 }
 
-/// Sanitize a tag for use *inside an HTML comment delimiter*. HTML comments
+/// Sanitize a namespace for use *inside an HTML comment delimiter*. HTML comments
 /// can't contain `--`, so we replace it with `__` for the delimiter only.
-/// The actual tag stays intact in the rule body so the example
+/// The actual namespace stays intact in the rule body so the example
 /// `smfs grep "..." <path>/` works.
-fn sanitize_for_delim(tag: &str) -> String {
-    tag.replace("--", "__")
+fn sanitize_for_delim(namespace: &str) -> String {
+    namespace.replace("--", "__")
 }
 
-fn begin_marker(tag: &str) -> String {
-    format!("{BEGIN_PREFIX}{}{BEGIN_SUFFIX}", sanitize_for_delim(tag))
+fn begin_marker(namespace: &str) -> String {
+    format!(
+        "{BEGIN_PREFIX}{}{BEGIN_SUFFIX}",
+        sanitize_for_delim(namespace)
+    )
 }
 
-fn end_marker(tag: &str) -> String {
-    format!("{END_PREFIX}{}{END_SUFFIX}", sanitize_for_delim(tag))
+fn end_marker(namespace: &str) -> String {
+    format!("{END_PREFIX}{}{END_SUFFIX}", sanitize_for_delim(namespace))
 }
 
 /// Compute the agent instruction files we *might* write to. We only touch
@@ -82,9 +85,9 @@ fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
-fn render_block(tag: &str, mount_path: &Path) -> String {
-    let begin = begin_marker(tag);
-    let end = end_marker(tag);
+fn render_block(namespace: &str, mount_path: &Path) -> String {
+    let begin = begin_marker(namespace);
+    let end = end_marker(namespace);
     let path_str = mount_path.display();
     format!(
         "{begin}\n\
@@ -105,9 +108,9 @@ fn render_block(tag: &str, mount_path: &Path) -> String {
 }
 
 /// Install the hint into every detected agent file. Idempotent: an existing
-/// block for `tag` is replaced; otherwise the new block is appended.
-pub fn install(tag: &str, mount_path: &Path) -> Result<Vec<PathBuf>> {
-    let block = render_block(tag, mount_path);
+/// block for `namespace` is replaced; otherwise the new block is appended.
+pub fn install(namespace: &str, mount_path: &Path) -> Result<Vec<PathBuf>> {
+    let block = render_block(namespace, mount_path);
     let mut written = Vec::new();
     for target in discover_targets() {
         let Some(parent) = target.path.parent() else {
@@ -116,7 +119,7 @@ pub fn install(tag: &str, mount_path: &Path) -> Result<Vec<PathBuf>> {
         if !parent.exists() {
             continue;
         }
-        match write_block(&target.path, tag, &block) {
+        match write_block(&target.path, namespace, &block) {
             Ok(true) => written.push(target.path),
             Ok(false) => {}
             Err(e) => tracing::warn!(path=?target.path, error=%e, "failed to install hint"),
@@ -125,14 +128,14 @@ pub fn install(tag: &str, mount_path: &Path) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
-/// Remove the hint for `tag` from every detected agent file.
-pub fn uninstall(tag: &str) -> Result<Vec<PathBuf>> {
+/// Remove the hint for `namespace` from every detected agent file.
+pub fn uninstall(namespace: &str) -> Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for target in discover_targets() {
         if !target.path.exists() {
             continue;
         }
-        match remove_block(&target.path, tag) {
+        match remove_block(&target.path, namespace) {
             Ok(true) => written.push(target.path),
             Ok(false) => {}
             Err(e) => tracing::warn!(path=?target.path, error=%e, "failed to remove hint"),
@@ -141,20 +144,20 @@ pub fn uninstall(tag: &str) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
-/// Result of an orphan sweep: per file, the list of tag names cleaned.
+/// Result of an orphan sweep: per file, the list of namespace names cleaned.
 pub type SweepReport = Vec<(PathBuf, Vec<String>)>;
 
-/// Scan every agent file for `smfs:*:` blocks; remove any whose tag has no
-/// live daemon. The optional `keep_tag` arg lets callers say "we're about
-/// to (re)install this tag, leave it alone even if its daemon is dead" so
+/// Scan every agent file for `smfs:*:` blocks; remove any whose namespace has no
+/// live daemon. The optional `keep_namespace` arg lets callers say "we're about
+/// to (re)install this namespace, leave it alone even if its daemon is dead" so
 /// the in-flight remount cycle isn't disturbed.
-pub fn sweep_orphans(keep_tag: Option<&str>) -> Result<SweepReport> {
+pub fn sweep_orphans(keep_namespace: Option<&str>) -> Result<SweepReport> {
     let mut report = Vec::new();
     for target in discover_targets() {
         if !target.path.exists() {
             continue;
         }
-        match sweep_one(&target.path, keep_tag) {
+        match sweep_one(&target.path, keep_namespace) {
             Ok(cleaned) if !cleaned.is_empty() => report.push((target.path, cleaned)),
             Ok(_) => {}
             Err(e) => tracing::warn!(path=?target.path, error=%e, "failed to sweep orphans"),
@@ -163,29 +166,29 @@ pub fn sweep_orphans(keep_tag: Option<&str>) -> Result<SweepReport> {
     Ok(report)
 }
 
-fn sweep_one(path: &Path, keep_tag: Option<&str>) -> Result<Vec<String>> {
+fn sweep_one(path: &Path, keep_namespace: Option<&str>) -> Result<Vec<String>> {
     let mut text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let blocks = find_all_blocks(&text);
     let mut cleaned = Vec::new();
-    // Iterate tags discovered in the file; each strip operation is idempotent
+    // Iterate namespaces discovered in the file; each strip operation is idempotent
     // and leaves the file in a consistent state.
-    for tag in blocks {
-        if Some(tag.as_str()) == keep_tag {
+    for namespace in blocks {
+        if Some(namespace.as_str()) == keep_namespace {
             continue;
         }
-        // The tag in the delimiter is sanitized; we don't have the original
-        // tag if it had `--`. Use the sanitized form for daemon liveness
-        // check too — the daemon writes under the unsanitized tag, so a
-        // sanitized tag with `__` won't match a real `--` tag's pid file.
-        // For v1 this is acceptable: sanitized-tag mismatch means we treat
-        // it as orphan (correct: a `--` tag is unusual; if daemon is up,
-        // re-mount of that exact tag will reinstall the block).
-        let alive = daemon::read_pid(&tag).is_some_and(daemon::pid_alive);
+        // The namespace in the delimiter is sanitized; we don't have the original
+        // namespace if it had `--`. Use the sanitized form for daemon liveness
+        // check too — the daemon writes under the unsanitized namespace, so a
+        // sanitized namespace with `__` won't match a real `--` namespace's pid file.
+        // For v1 this is acceptable: sanitized-namespace mismatch means we treat
+        // it as orphan (correct: a `--` namespace is unusual; if daemon is up,
+        // re-mount of that exact namespace will reinstall the block).
+        let alive = daemon::read_pid(&namespace).is_some_and(daemon::pid_alive);
         if alive {
             continue;
         }
-        text = strip_block(&text, &tag);
-        cleaned.push(tag);
+        text = strip_block(&text, &namespace);
+        cleaned.push(namespace);
     }
     if cleaned.is_empty() {
         return Ok(cleaned);
@@ -195,15 +198,15 @@ fn sweep_one(path: &Path, keep_tag: Option<&str>) -> Result<Vec<String>> {
     Ok(cleaned)
 }
 
-fn write_block(path: &Path, tag: &str, new_block: &str) -> Result<bool> {
+fn write_block(path: &Path, namespace: &str, new_block: &str) -> Result<bool> {
     let original = if path.exists() {
         fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
     } else {
         String::new()
     };
 
-    // Strip any existing block with this tag so re-install is idempotent.
-    let stripped = strip_block(&original, tag);
+    // Strip any existing block with this namespace so re-install is idempotent.
+    let stripped = strip_block(&original, namespace);
     let mut updated = stripped.trim_end_matches('\n').to_string();
     if !updated.is_empty() {
         updated.push_str("\n\n");
@@ -220,9 +223,9 @@ fn write_block(path: &Path, tag: &str, new_block: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn remove_block(path: &Path, tag: &str) -> Result<bool> {
+fn remove_block(path: &Path, namespace: &str) -> Result<bool> {
     let original = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let stripped = strip_block(&original, tag);
+    let stripped = strip_block(&original, namespace);
     let final_text = trim_trailing_blank_lines(&stripped);
     if final_text == original {
         return Ok(false);
@@ -231,11 +234,11 @@ fn remove_block(path: &Path, tag: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Remove the begin..end block for `tag` from `text`. Tolerant: if begin
+/// Remove the begin..end block for `namespace` from `text`. Tolerant: if begin
 /// is found but end isn't (malformed), leaves `text` unchanged.
-fn strip_block(text: &str, tag: &str) -> String {
-    let begin = begin_marker(tag);
-    let end = end_marker(tag);
+fn strip_block(text: &str, namespace: &str) -> String {
+    let begin = begin_marker(namespace);
+    let end = end_marker(namespace);
 
     let Some(begin_idx) = text.find(&begin) else {
         return text.to_string();
@@ -272,23 +275,23 @@ fn strip_block(text: &str, tag: &str) -> String {
     out
 }
 
-/// Return the unsanitized tag from delimiter-form. Used by orphan sweep —
-/// note this returns the *delimiter* tag (sanitized), which is sufficient
-/// for re-stripping the block but cannot recover a `--`-containing tag.
+/// Return the unsanitized namespace from delimiter-form. Used by orphan sweep —
+/// note this returns the *delimiter* namespace (sanitized), which is sufficient
+/// for re-stripping the block but cannot recover a `--`-containing namespace.
 fn find_all_blocks(text: &str) -> Vec<String> {
-    let mut tags = Vec::new();
+    let mut namespaces = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel) = text[cursor..].find(BEGIN_PREFIX) {
         let abs = cursor + rel;
-        let tag_start = abs + BEGIN_PREFIX.len();
-        let Some(suffix_rel) = text[tag_start..].find(BEGIN_SUFFIX) else {
+        let namespace_start = abs + BEGIN_PREFIX.len();
+        let Some(suffix_rel) = text[namespace_start..].find(BEGIN_SUFFIX) else {
             break;
         };
-        let tag = &text[tag_start..tag_start + suffix_rel];
-        tags.push(tag.to_string());
-        cursor = tag_start + suffix_rel + BEGIN_SUFFIX.len();
+        let namespace = &text[namespace_start..namespace_start + suffix_rel];
+        namespaces.push(namespace.to_string());
+        cursor = namespace_start + suffix_rel + BEGIN_SUFFIX.len();
     }
-    tags
+    namespaces
 }
 
 fn trim_trailing_blank_lines(s: &str) -> String {
@@ -362,18 +365,18 @@ mod tests {
         fake_home(tmp.path());
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
 
-        let written = install("test_tag", Path::new("/Users/x/mem")).unwrap();
+        let written = install("test_namespace", Path::new("/Users/x/mem")).unwrap();
         assert_eq!(written.len(), 1);
         let file = tmp.path().join(".claude/CLAUDE.md");
         let content = fs::read_to_string(&file).unwrap();
-        assert!(content.contains(">>> smfs:test_tag:begin >>>"));
-        assert!(content.contains("<<< smfs:test_tag:end <<<"));
+        assert!(content.contains(">>> smfs:test_namespace:begin >>>"));
+        assert!(content.contains("<<< smfs:test_namespace:end <<<"));
         assert!(content.contains("/Users/x/mem"));
 
-        let removed = uninstall("test_tag").unwrap();
+        let removed = uninstall("test_namespace").unwrap();
         assert_eq!(removed.len(), 1);
         let after = fs::read_to_string(&file).unwrap();
-        assert!(!after.contains("smfs:test_tag"));
+        assert!(!after.contains("smfs:test_namespace"));
     }
 
     #[test]
@@ -413,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_tags_coexist() {
+    fn multiple_namespaces_coexist() {
         let _g = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         fake_home(tmp.path());
@@ -471,8 +474,8 @@ mod tests {
         let content = fs::read_to_string(tmp.path().join(".claude/CLAUDE.md")).unwrap();
         // Delimiter must NOT contain `--` (HTML comment safety):
         assert!(content.contains(">>> smfs:my__ctr:begin >>>"));
-        // Rule body keeps the real tag for the smfs grep example to work.
-        // (We use the path in the rule body, not the tag, so no assertion
+        // Rule body keeps the real namespace for the smfs grep example to work.
+        // (We use the path in the rule body, not the namespace, so no assertion
         // there — but the `smfs grep` invocation example uses the path.)
         uninstall("my--ctr").unwrap();
         let after = fs::read_to_string(tmp.path().join(".claude/CLAUDE.md")).unwrap();
@@ -480,13 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn find_all_blocks_lists_tags() {
+    fn find_all_blocks_lists_namespaces() {
         let text = "\
             <!-- >>> smfs:a:begin >>> -->\nx\n<!-- <<< smfs:a:end <<< -->\n\
             \n\
             <!-- >>> smfs:b:begin >>> -->\ny\n<!-- <<< smfs:b:end <<< -->\n";
-        let tags = find_all_blocks(text);
-        assert_eq!(tags, vec!["a".to_string(), "b".to_string()]);
+        let namespaces = find_all_blocks(text);
+        assert_eq!(namespaces, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]

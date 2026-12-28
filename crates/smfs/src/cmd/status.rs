@@ -8,9 +8,9 @@ use smfs_core::daemon::protocol::{Request, Response};
 
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Container tag of the mount to query. Defaults to the tag resolved
+    /// Namespace of the mount to query. Defaults to the namespace resolved
     /// from the nearest `.smfs` marker walking up from the current dir.
-    pub tag: Option<String>,
+    pub namespace: Option<String>,
 
     /// Emit the raw JSON response instead of a formatted line.
     #[arg(long)]
@@ -18,13 +18,13 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let tag = resolve_tag(args.tag)?;
-    let resp = send_request(&tag, Request::Status)
+    let namespace = resolve_namespace(args.namespace)?;
+    let resp = send_request(&namespace, Request::Status)
         .await
-        .with_context(|| format!("status for tag '{tag}'"))?;
+        .with_context(|| format!("status for namespace '{namespace}'"))?;
     match resp {
         Response::Status {
-            tag,
+            namespace,
             mount_path,
             pid,
             uptime_secs,
@@ -36,7 +36,7 @@ pub async fn run(args: Args) -> Result<()> {
         } => {
             if args.json {
                 let out = serde_json::json!({
-                    "tag": tag,
+                    "namespace": namespace,
                     "mount_path": mount_path,
                     "pid": pid,
                     "uptime_secs": uptime_secs,
@@ -48,7 +48,7 @@ pub async fn run(args: Args) -> Result<()> {
                 });
                 println!("{}", serde_json::to_string(&out)?);
             } else {
-                println!("tag:          {tag}");
+                println!("namespace:    {namespace}");
                 println!("mount path:   {mount_path}");
                 println!("pid:          {pid}");
                 println!("uptime:       {uptime_secs}s");
@@ -71,11 +71,11 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
-pub(crate) fn resolve_tag(explicit: Option<String>) -> Result<String> {
+pub(crate) fn resolve_namespace(explicit: Option<String>) -> Result<String> {
     if let Some(t) = explicit {
         return Ok(t);
     }
     let marker = super::marker::read_smfs_marker()
-        .context("no --tag given and no .smfs marker found in cwd ancestors")?;
-    Ok(marker.tag)
+        .context("no --namespace given and no .smfs marker found in cwd ancestors")?;
+    Ok(marker.namespace)
 }

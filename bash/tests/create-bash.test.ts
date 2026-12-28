@@ -14,11 +14,12 @@ describe("createBash factory", () => {
     });
     const { bash, volume } = await createBash({
       apiKey: "stub",
-      containerTag: "test_b6_stub",
+      namespace: "test_b6_stub",
       eagerLoad: false,
     });
     expect(bash).toBeDefined();
     expect(volume).toBeDefined();
+    expect(volume.namespace).toBe("test_b6_stub");
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
@@ -26,7 +27,7 @@ describe("createBash factory", () => {
   it("does not pre-populate any synthetic dirs at boot", async () => {
     const { volume } = await createBash({
       apiKey: "stub",
-      containerTag: "test_b6_layout",
+      namespace: "test_b6_layout",
       eagerLoad: false,
     });
     expect(volume.pathIndex.syntheticDirPaths()).toEqual([]);
@@ -35,7 +36,7 @@ describe("createBash factory", () => {
   it("registers sgrep as a custom command (sgrep --help works)", async () => {
     const { bash } = await createBash({
       apiKey: "stub",
-      containerTag: "test_b6_sgrep",
+      namespace: "test_b6_sgrep",
       eagerLoad: false,
     });
     const r = await bash.exec("sgrep --help");
@@ -49,7 +50,7 @@ describe("createBash factory", () => {
     // to confirm refresh invokes it.
     const { volume, refresh } = await createBash({
       apiKey: "stub",
-      containerTag: "test_b6_refresh",
+      namespace: "test_b6_refresh",
       eagerLoad: false,
     });
     const spy = vi.spyOn(volume, "listByPrefix").mockResolvedValue([]);

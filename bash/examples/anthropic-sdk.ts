@@ -12,7 +12,7 @@ const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 if (!SUPERMEMORY_API_KEY) throw new Error("SUPERMEMORY_API_KEY is required");
 if (!ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY is required");
 
-const CONTAINER_TAG = process.env.CONTAINER_TAG ?? "agent_memory";
+const NAMESPACE = process.env.NAMESPACE ?? "agent_memory";
 const MODEL = process.env.ANTHROPIC_MODEL ?? "claude-sonnet-4-5-20250929";
 const PROMPT =
   process.env.PROMPT ??
@@ -20,7 +20,7 @@ const PROMPT =
 
 const { bash, toolDescription } = await createBash({
   apiKey: SUPERMEMORY_API_KEY,
-  containerTag: CONTAINER_TAG,
+  namespace: NAMESPACE,
 });
 
 const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });

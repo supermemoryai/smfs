@@ -91,6 +91,7 @@ impl Db {
 
         db.ensure_root()?;
         db.ensure_config()?;
+        db.push_queue_release_inflight();
 
         Ok(db)
     }
@@ -143,6 +144,19 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) fn document_create_id(&self, ino: u64) -> rusqlite::Result<String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO fs_config (key, value) VALUES ('document_id_prefix', 'smfs-' || lower(hex(randomblob(16))))",
+            [],
+        )?;
+        conn.query_row(
+            "SELECT value || '-' || ?1 FROM fs_config WHERE key = 'document_id_prefix'",
+            [ino as i64],
+            |row| row.get(0),
+        )
+    }
+
     /// Look up the remote document ID for an inode, if one has been stored.
     pub(crate) fn get_remote_id(&self, ino: u64) -> Option<String> {
         let conn = self.conn.lock();
@@ -178,6 +192,50 @@ impl Db {
             "UPDATE fs_inode SET dirty_since = ?2 WHERE ino = ?1",
             rusqlite::params![ino as i64, epoch_ms],
         );
+    }
+
+    /// No-op if a write landed since the push worker read the watermark.
+    pub(crate) fn clear_dirty_if_unchanged(&self, ino: u64, observed: Option<i64>) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE fs_inode SET dirty_since = NULL WHERE ino = ?1 AND dirty_since IS ?2",
+            rusqlite::params![ino as i64, observed],
+        );
+    }
+
+    pub(crate) fn has_pending_push(&self, ino: u64) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0 AND (content_ino = ?1 OR pending_content_ino = ?1)",
+            [ino as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn create_attempted(&self, ino: u64) -> bool {
+        self.sync_meta_get(&create_attempt_key(ino)).is_some()
+    }
+
+    pub(crate) fn set_create_attempted(&self, ino: u64, attempted: bool) {
+        let key = create_attempt_key(ino);
+        if attempted {
+            self.sync_meta_set(&key, "1");
+        } else {
+            let conn = self.conn.lock();
+            let _ = conn.execute("DELETE FROM sync_meta WHERE key = ?1", [key]);
+        }
+    }
+
+    /// Rows left inflight by a daemon that died are handed back to the queue.
+    pub(crate) fn push_queue_release_inflight(&self) -> usize {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE push_queue SET inflight_started_at = NULL WHERE inflight_started_at IS NOT NULL",
+            [],
+        )
+        .unwrap_or(0)
     }
 
     /// Get the dirty watermark for an inode, if any.
@@ -285,14 +343,29 @@ impl Db {
         let op_str = op.as_str();
         let content_i64 = content_ino.map(|n| n as i64);
 
-        let inflight_started: Option<i64> = conn
+        let existing: Option<(Option<i64>, bool, i64)> = conn
             .query_row(
-                "SELECT inflight_started_at FROM push_queue WHERE filepath = ?1",
+                "SELECT inflight_started_at, poisoned, updated_at FROM push_queue WHERE filepath = ?1",
                 [filepath],
-                |r| r.get::<_, Option<i64>>(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .ok()
-            .flatten();
+            .ok();
+        let inflight_started = existing.and_then(|(inflight, _, _)| inflight);
+
+        let is_upload = matches!(op, PushOp::Create | PushOp::Update | PushOp::UploadBinary);
+        if let (true, Some((_, true, rejected_at)), Some(ino)) = (is_upload, existing, content_i64)
+        {
+            let written_since: bool = conn
+                .query_row(
+                    "SELECT COALESCE(dirty_since, 0) > ?2 FROM fs_inode WHERE ino = ?1",
+                    rusqlite::params![ino, rejected_at],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !written_since {
+                return;
+            }
+        }
 
         if inflight_started.is_some() {
             // Inflight; park write in the pending slot. Latest always wins.
@@ -321,6 +394,8 @@ impl Db {
                     remote_id  = COALESCE(excluded.remote_id, push_queue.remote_id),
                     attempt    = 0,
                     last_error = NULL,
+                    poisoned   = 0,
+                    last_status = NULL,
                     updated_at = excluded.updated_at",
                 rusqlite::params![filepath, op_str, content_i64, rename_to, remote_id, now_ms],
             );
@@ -364,6 +439,8 @@ impl Db {
                     remote_id  = COALESCE(?2, remote_id),
                     attempt    = 0,
                     last_error = NULL,
+                    poisoned   = 0,
+                    last_status = NULL,
                     updated_at = ?3
               WHERE filepath = ?4
                 AND op IN ('create','upload_binary')
@@ -592,15 +669,15 @@ impl Db {
         out
     }
 
-    /// Inodes whose server-side processing has not reached `done`. Drives the
-    /// status poller (loop E) and stuck detection.
+    /// Inodes whose server-side processing has not reached `done` or `failed`.
+    /// Drives the status poller (loop E) and stuck detection.
     pub(crate) fn inodes_awaiting_done(&self) -> Vec<AwaitingDone> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
             "SELECT ino, remote_id, last_status, last_status_at
                FROM fs_remote
               WHERE remote_id IS NOT NULL
-                AND (last_status IS NULL OR last_status != 'done')",
+                AND (last_status IS NULL OR last_status NOT IN ('done', 'failed'))",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -661,6 +738,10 @@ impl Db {
         .map(|n| n as usize)
         .unwrap_or(0)
     }
+}
+
+fn create_attempt_key(ino: u64) -> String {
+    format!("create_attempt:{ino}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -17,8 +17,8 @@ mod cmd;
 #[command(
     name = "smfs",
     version,
-    about = "Mount your Supermemory container as a local filesystem",
-    long_about = "supermemoryfs (smfs) — exposes a Supermemory container as a real local directory. \
+    about = "Mount a Supermemory namespace as a local filesystem",
+    long_about = "supermemoryfs (smfs) — exposes a Supermemory namespace as a real local directory. \
                   Typically invoked indirectly via `supermemory mount`, but can also be used directly."
 )]
 struct Cli {
