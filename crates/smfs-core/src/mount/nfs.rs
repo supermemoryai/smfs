@@ -534,8 +534,10 @@ fn nfs_mount_command(port: u16, mountpoint: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::process::Command;
 
-    let options =
-        format!("locallocks,vers=3,tcp,port={port},mountport={port},soft,timeo=10,retrans=2");
+    // nonegnamecache: a pull can add a file the kernel was just told is missing.
+    let options = format!(
+        "locallocks,nonegnamecache,vers=3,tcp,port={port},mountport={port},soft,timeo=10,retrans=2"
+    );
     let output = Command::new("/sbin/mount_nfs")
         .arg("-o")
         .arg(&options)

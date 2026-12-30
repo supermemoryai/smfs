@@ -523,8 +523,7 @@ async fn test_reconcile_pdf_synthesizes_pdf_transcription_sibling() {
         .is_some());
 }
 
-/// The macOS NFS client only drops cached listings and missing-file answers when
-/// the directory's mtime moves.
+/// The macOS NFS client only drops a cached listing when the directory's mtime moves.
 #[tokio::test]
 async fn test_remote_create_and_delete_bump_parent_mtime() {
     let fs = fs();

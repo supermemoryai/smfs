@@ -1242,7 +1242,7 @@ fn is_synthesized_name(doc_id: &str, name: &str) -> bool {
 }
 
 /// Bump a directory's timestamps after its entries change. The macOS NFS client
-/// keeps cached listings and "no such file" answers until they move.
+/// keeps its cached listing until they move.
 fn touch_dir(conn: &rusqlite::Connection, dir_ino: i64) -> rusqlite::Result<()> {
     let now = Timestamp::now();
     conn.execute(
