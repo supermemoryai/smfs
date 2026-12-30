@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use smfs_core::daemon;
-use smfs_core::daemon::client::send_request;
+use smfs_core::daemon::client::send_request_to_path;
 use smfs_core::daemon::protocol::{Request, Response};
 
 pub async fn run() -> Result<()> {
@@ -13,13 +13,10 @@ pub async fn run() -> Result<()> {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sock") {
                 continue;
-            };
-            let Some(namespace) = name.strip_suffix(".sock") else {
-                continue;
-            };
-            match send_request(namespace, Request::Status).await {
+            }
+            match send_request_to_path(&path, Request::Status).await {
                 Ok(Response::Status {
                     namespace,
                     mount_path,

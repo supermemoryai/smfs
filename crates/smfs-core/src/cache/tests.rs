@@ -523,6 +523,28 @@ async fn test_reconcile_pdf_synthesizes_pdf_transcription_sibling() {
         .is_some());
 }
 
+/// The macOS NFS client only drops a cached listing when the directory's mtime moves.
+#[tokio::test]
+async fn test_remote_create_and_delete_bump_parent_mtime() {
+    let fs = fs();
+    fs.reconcile_one(&doc_with("d0", "/notes/first.md", "text", "one", "done"))
+        .unwrap();
+    let dir = fs.lookup(ROOT, "notes").await.unwrap().unwrap().ino;
+    let mtime = || async {
+        let m = fs.getattr(dir).await.unwrap().unwrap().mtime;
+        (m.sec, m.nsec)
+    };
+
+    let before = mtime().await;
+    fs.reconcile_one(&doc_with("d1", "/notes/second.md", "text", "two", "done"))
+        .unwrap();
+    let created = mtime().await;
+    assert!(created > before);
+
+    fs.apply_deletion("d1").unwrap();
+    assert!(mtime().await > created);
+}
+
 #[tokio::test]
 async fn test_reconcile_text_creates_no_sibling() {
     let fs = fs();

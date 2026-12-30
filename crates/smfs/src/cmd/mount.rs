@@ -153,6 +153,13 @@ pub async fn run(mut args: Args) -> Result<()> {
             );
         }
     }
+    let socket = smfs_core::daemon::socket_path(&namespace);
+    if !smfs_core::daemon::fits_socket(&socket) {
+        anyhow::bail!(
+            "the cache path is too long for a control socket: {}. Mount with a shorter HOME.",
+            socket.display(),
+        );
+    }
     // Clean any leftover socket/pid from a prior crash.
     smfs_core::daemon::cleanup_stale(&namespace);
     smfs_core::daemon::ensure_dirs()?;
@@ -187,7 +194,6 @@ pub async fn run(mut args: Args) -> Result<()> {
     // The child will self-install a session via setsid; parent just waits
     // until the child's IPC socket comes up, then exits.
 
-    let socket = smfs_core::daemon::socket_path(&namespace);
     let startup_timeout = Duration::from_secs(args.startup_timeout);
     let mut wait_state = StartupWaitState::new(startup_timeout, Instant::now());
     let mut display = StartupDisplay::new(&namespace);

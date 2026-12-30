@@ -20,7 +20,7 @@ pub mod client;
 pub mod ipc;
 pub mod protocol;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::cache_dir;
 
@@ -37,8 +37,26 @@ pub fn startup_dir() -> PathBuf {
     cache_dir().join("startup")
 }
 
+/// Longest Unix socket path the OS accepts, without the trailing NUL.
+const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// The namespace's IPC socket. A name that would push the path past the OS
+/// limit is replaced by its hash, after a dot that no namespace can contain.
 pub fn socket_path(namespace: &str) -> PathBuf {
-    sockets_dir().join(format!("{namespace}.sock"))
+    socket_path_in(&sockets_dir(), namespace)
+}
+
+fn socket_path_in(dir: &Path, namespace: &str) -> PathBuf {
+    let path = dir.join(format!("{namespace}.sock"));
+    if fits_socket(&path) {
+        return path;
+    }
+    dir.join(format!(".{:016x}.sock", crate::hash::fnv1a(namespace)))
+}
+
+/// False when the cache directory alone is too long for any socket.
+pub fn fits_socket(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_SOCKET_PATH
 }
 pub fn pid_path(namespace: &str) -> PathBuf {
     pids_dir().join(format!("{namespace}.pid"))
@@ -126,4 +144,28 @@ pub fn cleanup_stale(namespace: &str) -> bool {
         _ => {}
     }
     cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_namespace_keeps_its_name() {
+        let dir = Path::new("/Users/someone/Library/Caches/ai.supermemory.supermemoryfs/sockets");
+        assert_eq!(socket_path_in(dir, "notes"), dir.join("notes.sock"));
+    }
+
+    #[test]
+    fn long_namespaces_get_distinct_sockets_that_fit() {
+        let dir = Path::new("/Users/someone/Library/Caches/ai.supermemory.supermemoryfs/sockets");
+        let a = socket_path_in(dir, &"a".repeat(100));
+        let b = socket_path_in(dir, &"b".repeat(100));
+        assert!(fits_socket(&a) && fits_socket(&b));
+        assert_ne!(a, b);
+        assert_eq!(a, socket_path_in(dir, &"a".repeat(100)));
+
+        let hash = format!("{:016x}", crate::hash::fnv1a(&"a".repeat(100)));
+        assert_ne!(a, socket_path_in(dir, &hash));
+    }
 }
