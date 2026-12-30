@@ -169,6 +169,7 @@ impl SupermemoryFs {
                     [parent_ino as i64],
                 )
                 .map_err(sql_err)?;
+                touch_dir(&conn, parent_ino as i64).map_err(sql_err)?;
 
                 self.dentry_cache
                     .lock()
@@ -465,6 +466,7 @@ impl SupermemoryFs {
                 rusqlite::params![filename, parent_ino as i64, ino as i64],
             )
             .map_err(sql_err)?;
+            touch_dir(&conn, parent_ino as i64).map_err(sql_err)?;
 
             if !content.is_empty() {
                 let chunk_size = self.db.chunk_size;
@@ -584,6 +586,7 @@ impl SupermemoryFs {
         );
         let _ = conn.execute("DELETE FROM fs_data WHERE ino = ?1", [ino]);
         let _ = conn.execute("DELETE FROM fs_inode WHERE ino = ?1", [ino]);
+        let _ = touch_dir(&conn, parent_ino as i64);
         drop(conn);
         self.dentry_cache
             .lock()
@@ -640,6 +643,8 @@ impl SupermemoryFs {
             "UPDATE fs_dentry SET parent_ino = ?1, name = ?2 WHERE ino = ?3",
             rusqlite::params![new_parent as i64, new_name, ino],
         );
+        let _ = touch_dir(&conn, old_parent as i64);
+        let _ = touch_dir(&conn, new_parent as i64);
         drop(conn);
         let mut cache = self.dentry_cache.lock();
         cache.pop(&(old_parent, old_name.to_string()));
@@ -726,6 +731,8 @@ impl SupermemoryFs {
             rusqlite::params![new_parent as i64, new_name, ino as i64],
         )
         .map_err(sql_err)?;
+        touch_dir(&conn, old_parent).map_err(sql_err)?;
+        touch_dir(&conn, new_parent as i64).map_err(sql_err)?;
         drop(conn);
         let mut cache = self.dentry_cache.lock();
         cache.pop(&(old_parent as u64, old_name));
@@ -843,6 +850,7 @@ impl SupermemoryFs {
                 rusqlite::params![filename, parent_ino as i64, new_ino as i64],
             )
             .map_err(sql_err)?;
+            touch_dir(&conn, parent_ino as i64).map_err(sql_err)?;
             for (i, chunk_data) in bytes.chunks(chunk_size).enumerate() {
                 conn.execute(
                     "INSERT INTO fs_data (ino, chunk_index, data) VALUES (?1, ?2, ?3)",
@@ -899,6 +907,7 @@ impl SupermemoryFs {
             rusqlite::params![filename, parent_ino as i64, ino as i64],
         )
         .map_err(sql_err)?;
+        touch_dir(&conn, parent_ino as i64).map_err(sql_err)?;
         drop(conn);
         self.dentry_cache.lock().put((parent_ino, filename), ino);
         Ok(ino)
@@ -992,6 +1001,7 @@ impl SupermemoryFs {
             .map_err(sql_err)?;
         conn.execute("DELETE FROM fs_remote WHERE ino = ?1", [ino as i64])
             .map_err(sql_err)?;
+        touch_dir(&conn, parent_ino).map_err(sql_err)?;
         drop(conn);
         self.dentry_cache.lock().pop(&(parent_ino as u64, name));
         Ok(true)
@@ -1197,13 +1207,7 @@ fn synthesized_name(doc_id: &str, disambiguate: bool) -> String {
     if !disambiguate && !stem.is_empty() && stem == doc_id {
         return format!("{stem}.md");
     }
-    // FNV-1a: stable across runs and platforms, no extra dependency.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in doc_id.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{stem}-{:08x}.md", hash as u32)
+    format!("{stem}-{:08x}.md", crate::hash::fnv1a(doc_id) as u32)
 }
 
 fn raw_source_key(ino: u64) -> String {
@@ -1235,6 +1239,17 @@ fn is_synthesized_name(doc_id: &str, name: &str) -> bool {
         .and_then(|rest| rest.strip_prefix('-'))
         .and_then(|rest| rest.strip_suffix(".md"))
         .is_some_and(|counter| !counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Bump a directory's timestamps after its entries change. The macOS NFS client
+/// keeps cached listings and "no such file" answers until they move.
+fn touch_dir(conn: &rusqlite::Connection, dir_ino: i64) -> rusqlite::Result<()> {
+    let now = Timestamp::now();
+    conn.execute(
+        "UPDATE fs_inode SET mtime = ?1, ctime = ?1, mtime_nsec = ?2, ctime_nsec = ?2 WHERE ino = ?3",
+        rusqlite::params![now.sec, now.nsec as i64, dir_ino],
+    )?;
+    Ok(())
 }
 
 fn sql_err(e: rusqlite::Error) -> VfsError {
