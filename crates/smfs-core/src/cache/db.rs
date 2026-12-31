@@ -73,6 +73,7 @@ impl Db {
             "ALTER TABLE fs_inode   ADD COLUMN derived     INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE push_queue ADD COLUMN poisoned    INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE push_queue ADD COLUMN last_status INTEGER",
+            "ALTER TABLE push_queue ADD COLUMN next_content_ino INTEGER",
         ];
         for sql in migrations {
             if let Err(e) = conn.execute(sql, []) {
@@ -207,7 +208,8 @@ impl Db {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT COUNT(*) > 0 FROM push_queue
-              WHERE poisoned = 0 AND (content_ino = ?1 OR pending_content_ino = ?1)",
+              WHERE poisoned = 0
+                AND (content_ino = ?1 OR pending_content_ino = ?1 OR next_content_ino = ?1)",
             [ino as i64],
             |r| r.get(0),
         )
@@ -324,6 +326,9 @@ impl Db {
     ///   (intermediate write is dropped on the floor).
     /// - Row exists AND inflight → write to the `pending_*` slot (if the
     ///   pending slot is also filled, the newest write wins there too).
+    /// - Row holds an unsent rename → the rename is about the file that left
+    ///   this path, so it is never replaced. Work for the file that took the
+    ///   path over waits behind it.
     pub(crate) fn push_queue_upsert(
         &self,
         filepath: &str,
@@ -351,6 +356,7 @@ impl Db {
             )
             .ok();
         let inflight_started = existing.and_then(|(inflight, _, _)| inflight);
+        let (rename_queued, rename_pending) = unsent_renames(&conn, filepath);
 
         let is_upload = matches!(op, PushOp::Create | PushOp::Update | PushOp::UploadBinary);
         if let (true, Some((_, true, rejected_at)), Some(ino)) = (is_upload, existing, content_i64)
@@ -367,7 +373,22 @@ impl Db {
             }
         }
 
-        if inflight_started.is_some() {
+        if rename_pending {
+            // An upload is inflight and its file was renamed since: both slots are taken.
+            let next = if is_upload { content_i64 } else { None };
+            let _ = conn.execute(
+                "UPDATE push_queue SET next_content_ino = ?2, updated_at = ?3 WHERE filepath = ?1",
+                rusqlite::params![filepath, next, now_ms],
+            );
+            drop(conn);
+            // The waiting file moved on before it was ever sent; upload it where it is now.
+            if let (PushOp::Rename, Some(ino), Some(to)) = (op, content_ino, rename_to) {
+                self.push_queue_upsert(to, PushOp::Create, Some(ino), None, remote_id, now_ms);
+            }
+            return;
+        }
+
+        if inflight_started.is_some() || rename_queued {
             // Inflight; park write in the pending slot. Latest always wins.
             let _ = conn.execute(
                 "UPDATE push_queue
@@ -391,7 +412,8 @@ impl Db {
                     op         = excluded.op,
                     content_ino= excluded.content_ino,
                     rename_to  = excluded.rename_to,
-                    remote_id  = COALESCE(excluded.remote_id, push_queue.remote_id),
+                    remote_id  = CASE WHEN push_queue.op = 'rename' THEN excluded.remote_id
+                                 ELSE COALESCE(excluded.remote_id, push_queue.remote_id) END,
                     attempt    = 0,
                     last_error = NULL,
                     poisoned   = 0,
@@ -429,6 +451,22 @@ impl Db {
             .unwrap_or(false);
         if !eligible {
             return false;
+        }
+
+        if unsent_renames(&conn, new_fp) != (false, false) {
+            let ino: Option<i64> = conn
+                .query_row(
+                    "SELECT content_ino FROM push_queue WHERE filepath = ?1",
+                    [old_fp],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let _ = conn.execute("DELETE FROM push_queue WHERE filepath = ?1", [old_fp]);
+            drop(conn);
+            let ino = ino.map(|n| n as u64);
+            self.push_queue_upsert(new_fp, PushOp::Create, ino, None, rebind_remote_id, now_ms);
+            return true;
         }
 
         let _ = conn.execute("DELETE FROM push_queue WHERE filepath = ?1", [new_fp]);
@@ -537,15 +575,21 @@ impl Db {
 
         if let Some((op, content_ino, rename_to)) = pending {
             // rename_to in pending indicates a rename op; if main slot's remote_id
-            // is set (create completed), carry it forward.
+            // is set (create completed), carry it forward. After a rename that ID went
+            // with the renamed file, so the file now at this path uses its own.
             let _ = conn.execute(
                 "UPDATE push_queue
-                    SET op                  = ?2,
+                    SET remote_id           = CASE WHEN op = 'rename'
+                                              THEN (SELECT remote_id FROM fs_remote WHERE ino = ?3)
+                                              ELSE remote_id END,
+                        op                  = ?2,
                         content_ino         = ?3,
                         rename_to           = ?4,
-                        pending_op          = NULL,
-                        pending_content_ino = NULL,
+                        pending_op          = CASE WHEN next_content_ino IS NULL
+                                              THEN NULL ELSE 'create' END,
+                        pending_content_ino = next_content_ino,
                         pending_rename_to   = NULL,
+                        next_content_ino    = NULL,
                         inflight_started_at = NULL,
                         attempt             = 0,
                         last_error          = NULL,
@@ -738,6 +782,17 @@ impl Db {
         .map(|n| n as usize)
         .unwrap_or(0)
     }
+}
+
+/// Whether the row for `filepath` holds a rename in its main and pending slots.
+fn unsent_renames(conn: &Connection, filepath: &str) -> (bool, bool) {
+    conn.query_row(
+        "SELECT op = 'rename' AND poisoned = 0, COALESCE(pending_op, '') = 'rename'
+           FROM push_queue WHERE filepath = ?1",
+        [filepath],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or((false, false))
 }
 
 fn create_attempt_key(ino: u64) -> String {

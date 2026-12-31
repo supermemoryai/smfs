@@ -418,6 +418,15 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                     db.push_queue_finalize_success(&job.filepath, now_ms());
                     db.push_notify().notify_one();
                 }
+                Err(ApiError::NotFound) => {
+                    // Deleted before the rename went out. Retrying can't succeed and would
+                    // hold back whatever now lives at the old path.
+                    tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename 404; document is gone");
+                    db.clear_remote_id_after_404(&job.filepath, &remote_id);
+                    requeue_unsent_content(fs, &job, &new_fp, None);
+                    db.push_queue_finalize_success(&job.filepath, now_ms());
+                    db.push_notify().notify_one();
+                }
                 Err(ApiError::Rejected { status, body }) => {
                     db.push_queue_poison(&job.filepath, status, &body, now_ms());
                     tracing::warn!(filepath = %job.filepath, status, "push: rename poisoned");
