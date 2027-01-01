@@ -312,11 +312,10 @@ impl crate::vfs::File for SqliteFile {
             PushOp::Create
         };
 
-        self.db.push_queue_upsert(
+        self.db.push_queue_edit(
             filepath,
             op,
-            Some(self.ino),
-            None,
+            self.ino,
             existing_remote_id.as_deref(),
             now_ms() + PUSH_DEBOUNCE_MS,
         );

@@ -216,6 +216,93 @@ impl Db {
         .unwrap_or(false)
     }
 
+    /// Queue an edited file, unless its own rename to this path is still waiting and will send it.
+    pub(crate) fn push_queue_edit(
+        &self,
+        filepath: &str,
+        op: PushOp,
+        ino: u64,
+        remote_id: Option<&str>,
+        now_ms: i64,
+    ) {
+        if self.is_being_renamed_to(ino, filepath) {
+            return;
+        }
+        self.push_queue_upsert(filepath, op, Some(ino), None, remote_id, now_ms);
+    }
+
+    fn is_being_renamed_to(&self, ino: u64, filepath: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0 AND filepath <> ?2
+                AND ((op = 'rename' AND rename_to = ?2
+                      AND (content_ino = ?1
+                           OR remote_id = (SELECT remote_id FROM fs_remote WHERE ino = ?1)))
+                  OR (pending_op = 'rename' AND pending_rename_to = ?2
+                      AND (content_ino = ?1 OR pending_content_ino = ?1)))",
+            rusqlite::params![ino as i64, filepath],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    }
+
+    /// A queued rename or delete will move this document, so a pull must leave it alone.
+    pub(crate) fn is_leaving_its_path(&self, remote_id: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0 AND remote_id = ?1
+                AND (op IN ('rename', 'delete') OR pending_op IN ('rename', 'delete'))",
+            [remote_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    }
+
+    /// A file deleted before its rename went out: that queue row deletes its document instead.
+    pub(crate) fn push_queue_delete_file(
+        &self,
+        filepath: &str,
+        ino: u64,
+        remote_id: Option<&str>,
+        now_ms: i64,
+    ) {
+        let handled = {
+            let conn = self.conn.lock();
+            let renames = conn
+                .execute(
+                    "UPDATE push_queue
+                        SET op          = 'delete',
+                            content_ino = NULL,
+                            rename_to   = CASE WHEN inflight_started_at IS NULL
+                                          THEN NULL ELSE rename_to END,
+                            attempt     = 0,
+                            last_error  = NULL,
+                            updated_at  = ?2
+                      WHERE op = 'rename' AND poisoned = 0 AND remote_id = ?1",
+                    rusqlite::params![remote_id, now_ms],
+                )
+                .unwrap_or(0);
+            let behind_upload = conn
+                .execute(
+                    "UPDATE push_queue
+                        SET pending_op = 'delete', pending_content_ino = NULL,
+                            pending_rename_to = NULL
+                      WHERE pending_op = 'rename' AND poisoned = 0 AND op <> 'rename'
+                        AND (content_ino = ?1 OR pending_content_ino = ?1)",
+                    [ino as i64],
+                )
+                .unwrap_or(0);
+            renames + behind_upload > 0
+        };
+        if handled {
+            self.push_notify.notify_one();
+        } else {
+            self.push_queue_upsert(filepath, PushOp::Delete, None, None, remote_id, now_ms);
+        }
+    }
+
     pub(crate) fn name_count(&self, ino: u64) -> i64 {
         let conn = self.conn.lock();
         conn.query_row(
@@ -224,6 +311,16 @@ impl Db {
             |r| r.get(0),
         )
         .unwrap_or(0)
+    }
+
+    pub(crate) fn file_exists(&self, ino: u64) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM fs_inode WHERE ino = ?1",
+            [ino as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(true)
     }
 
     /// On a failed lookup the answer is yes, so a delete never goes out on a guess.
@@ -248,6 +345,23 @@ impl Db {
             |r| r.get(0),
         )
         .unwrap_or(true)
+    }
+
+    pub(crate) fn take_over_document(&self, ino: u64, remote_id: &str) {
+        take_over_document(&self.conn.lock(), ino as i64, remote_id);
+    }
+
+    pub(crate) fn has_unsent_rename_to(&self, filepath: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0
+                AND ((op = 'rename' AND rename_to = ?1)
+                  OR (pending_op = 'rename' AND pending_rename_to = ?1))",
+            [filepath],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
     }
 
     pub(crate) fn create_attempted(&self, ino: u64) -> bool {
@@ -422,6 +536,16 @@ impl Db {
             return;
         }
 
+        if rename_queued && matches!(op, PushOp::Delete) && remote_id.is_none() {
+            let _ = conn.execute(
+                "UPDATE push_queue
+                    SET pending_op = NULL, pending_content_ino = NULL, pending_rename_to = NULL
+                  WHERE filepath = ?1",
+                [filepath],
+            );
+            return;
+        }
+
         if inflight_started.is_some() || rename_queued {
             // Inflight; park write in the pending slot. Latest always wins.
             let _ = conn.execute(
@@ -429,6 +553,7 @@ impl Db {
                     SET pending_op           = ?2,
                         pending_content_ino  = ?3,
                         pending_rename_to    = ?4,
+                        next_content_ino     = NULL,
                         updated_at           = ?5
                   WHERE filepath = ?1",
                 rusqlite::params![filepath, op_str, content_i64, rename_to, now_ms],
@@ -452,9 +577,25 @@ impl Db {
                     last_error = NULL,
                     poisoned   = 0,
                     last_status = NULL,
+                    pending_op = NULL,
+                    pending_content_ino = NULL,
+                    pending_rename_to = NULL,
                     updated_at = excluded.updated_at",
                 rusqlite::params![filepath, op_str, content_i64, rename_to, remote_id, now_ms],
             );
+            if let (true, Some(ino)) = (is_upload, content_i64) {
+                let inherited: Option<String> = conn
+                    .query_row(
+                        "SELECT remote_id FROM push_queue WHERE filepath = ?1",
+                        [filepath],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(id) = inherited {
+                    take_over_document(&conn, ino, &id);
+                }
+            }
         }
         drop(conn);
         self.push_notify.notify_one();
@@ -597,6 +738,17 @@ impl Db {
     /// Success: promote pending to main if any, else delete row.
     pub(crate) fn push_queue_finalize_success(&self, filepath: &str, now_ms: i64) {
         let conn = self.conn.lock();
+        let deleted_while_renaming = conn.execute(
+            "UPDATE push_queue
+                SET rename_to = NULL, inflight_started_at = NULL, attempt = 0, updated_at = ?2
+              WHERE filepath = ?1 AND op = 'delete'
+                AND rename_to IS NOT NULL AND remote_id IS NOT NULL",
+            rusqlite::params![filepath, now_ms],
+        );
+        if matches!(deleted_while_renaming, Ok(1)) {
+            return;
+        }
+
         let pending: Option<(String, Option<i64>, Option<String>)> = conn
             .query_row(
                 "SELECT pending_op, pending_content_ino, pending_rename_to
@@ -613,8 +765,11 @@ impl Db {
             // with the renamed file, so the file now at this path uses its own.
             let _ = conn.execute(
                 "UPDATE push_queue
-                    SET remote_id           = CASE WHEN op = 'rename'
+                    SET remote_id           = CASE WHEN op IN ('rename', 'delete')
                                               THEN (SELECT remote_id FROM fs_remote WHERE ino = ?3)
+                                              WHEN ?2 = 'rename'
+                                              THEN COALESCE((SELECT remote_id FROM fs_remote
+                                                              WHERE ino = ?3), remote_id)
                                               ELSE remote_id END,
                         op                  = ?2,
                         content_ino         = ?3,
@@ -682,6 +837,30 @@ impl Db {
               WHERE filepath = ?1",
             rusqlite::params![filepath, reason, http_status as i64, now_ms],
         );
+    }
+
+    /// Hand the row to the work waiting behind the rename, or poison it if there is none.
+    pub(crate) fn push_queue_reject_rename(
+        &self,
+        filepath: &str,
+        http_status: u16,
+        reason: &str,
+        now_ms: i64,
+    ) {
+        let waiting = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT pending_op IS NOT NULL OR op = 'delete' FROM push_queue WHERE filepath = ?1",
+                [filepath],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+        };
+        if waiting {
+            self.push_queue_finalize_success(filepath, now_ms);
+        } else {
+            self.push_queue_poison(filepath, http_status, reason, now_ms);
+        }
     }
 
     #[allow(dead_code)]
@@ -827,6 +1006,20 @@ fn unsent_renames(conn: &Connection, filepath: &str) -> (bool, bool) {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap_or((false, false))
+}
+
+/// Maps a document to the file now uploading into it, if its previous file is gone.
+fn take_over_document(conn: &Connection, ino: i64, remote_id: &str) {
+    let _ = conn.execute(
+        "DELETE FROM fs_remote WHERE remote_id = ?1 AND ino NOT IN (SELECT ino FROM fs_inode)",
+        [remote_id],
+    );
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO fs_remote (ino, remote_id)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM fs_remote WHERE remote_id = ?2)
+                         AND EXISTS (SELECT 1 FROM fs_inode WHERE ino = ?1)",
+        rusqlite::params![ino, remote_id],
+    );
 }
 
 fn create_attempt_key(ino: u64) -> String {

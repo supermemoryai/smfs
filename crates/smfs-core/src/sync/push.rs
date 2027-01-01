@@ -197,6 +197,48 @@ fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, status: u16, bod
     }
 }
 
+const RENAME_AGAIN_MAX: i64 = 3;
+
+/// A save can replace the file while its rename is going out; the document goes to the new one.
+fn renamed_file(
+    db: &crate::cache::db::Db,
+    job: &crate::cache::db::PushJob,
+    remote_id: &str,
+) -> Option<u64> {
+    job.content_ino
+        .filter(|ino| db.file_exists(*ino))
+        .or_else(|| db.ino_by_remote_id(remote_id))
+}
+
+async fn rename_document(
+    api: &crate::api::ApiClient,
+    remote_id: &str,
+    filepath: &str,
+) -> Result<(), ApiError> {
+    let req = UpdateDocumentReq {
+        filepath: Some(filepath.to_string()),
+        content: None,
+        metadata: None,
+    };
+    api.update_document(remote_id, &req).await
+}
+
+/// Tell the user the server refused the new name, and let the file now at the old path go ahead.
+fn reject_rename(fs: &Arc<SupermemoryFs>, old_fp: &str, new_fp: &str, status: u16, body: &str) {
+    fs.db()
+        .push_queue_reject_rename(old_fp, status, body, now_ms());
+    fs.db().push_notify().notify_one();
+    let reason = format!(
+        "smfs: server rejected this file name (HTTP {status}).\n\nreason: {body}\n\nThe server still has this file as {old_fp}. Rename it to a name the server accepts, for example one with an extension. Until then a new {old_fp} can't sync.\n"
+    );
+    let sibling = format!("{new_fp}.smfs-error.txt");
+    if let Err(e) = fs.create_derived_sibling(&sibling, &reason) {
+        tracing::warn!(old = %old_fp, sibling, error = %e, "push: failed to write error sibling");
+    } else {
+        tracing::warn!(old = %old_fp, new = %new_fp, status, "push: rename rejected; error sibling written");
+    }
+}
+
 async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
     let api = fs.api().expect("push worker requires api");
     let db = fs.db();
@@ -229,6 +271,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 // processing — PATCHing a doc mid-pipeline silently drops
                 // the content update.
                 wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
+                db.take_over_document(ino, remote_id);
 
                 let req = UpdateDocumentReq {
                     filepath: Some(job.filepath.clone()),
@@ -394,13 +437,16 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
         }
 
         PushOp::Rename => {
-            let Some(new_fp) = job.rename_to.clone() else {
+            let Some(queued_fp) = job.rename_to.clone() else {
                 tracing::warn!(filepath = %job.filepath, "push: rename without rename_to; dropping row");
                 db.push_queue_drop(&job.filepath);
                 return;
             };
             let remote_id = match job.remote_id.clone() {
                 Some(id) => Some(id),
+                None if job.content_ino.is_some() => {
+                    job.content_ino.and_then(|i| db.get_remote_id(i))
+                }
                 None => match api.list_documents(Some(&job.filepath)).await {
                     Ok(docs) => docs.into_iter().next().map(|d| d.id),
                     Err(e) => {
@@ -418,8 +464,8 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
             };
 
             let Some(remote_id) = remote_id else {
-                tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename target has no remote doc; nothing to do");
-                requeue_unsent_content(fs, &job, &new_fp, None);
+                tracing::debug!(old = %job.filepath, new = %queued_fp, "push: rename target has no remote doc; nothing to do");
+                requeue_unsent_content(fs, job.content_ino, &queued_fp, None);
                 db.push_queue_finalize_success(&job.filepath, now_ms());
                 db.push_notify().notify_one();
                 return;
@@ -429,31 +475,45 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
             // as PATCH.
             wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
 
-            let req = UpdateDocumentReq {
-                filepath: Some(new_fp.clone()),
-                content: None,
-                metadata: None,
-            };
-            match api.update_document(&remote_id, &req).await {
+            let new_fp = fs.rename_target(&remote_id, &queued_fp);
+            let mut sent_fp = &new_fp;
+            let mut renamed = rename_document(api, &remote_id, sent_fp).await;
+            if matches!(renamed, Err(ApiError::Conflict(_))) && queued_fp != new_fp {
+                sent_fp = &queued_fp;
+                renamed = rename_document(api, &remote_id, sent_fp).await;
+            }
+            if renamed.is_ok()
+                && job.attempt < RENAME_AGAIN_MAX
+                && fs.rename_target(&remote_id, sent_fp) != *sent_fp
+            {
+                let bo = backoff_ms(job.attempt);
+                db.push_queue_finalize_failure(&job.filepath, "renamed again", now_ms(), bo);
+                return;
+            }
+            match renamed {
                 Ok(()) => {
                     tracing::debug!(old = %job.filepath, new = %new_fp, remote_id, "push: rename ok");
                     wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
-                    requeue_unsent_content(fs, &job, &new_fp, Some(&remote_id));
+                    let source = renamed_file(db, &job, &remote_id);
+                    requeue_unsent_content(fs, source, &new_fp, Some(&remote_id));
+                    fs.remove_error_sibling(&new_fp);
                     db.push_queue_finalize_success(&job.filepath, now_ms());
+                    requeue_edit_missed_by_rename(fs, source, &new_fp, Some(&remote_id));
                     db.push_notify().notify_one();
                 }
                 Err(ApiError::NotFound) => {
                     // Deleted before the rename went out. Retrying can't succeed and would
                     // hold back whatever now lives at the old path.
                     tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename 404; document is gone");
+                    let source = renamed_file(db, &job, &remote_id);
                     db.clear_remote_id_after_404(&job.filepath, &remote_id);
-                    requeue_unsent_content(fs, &job, &new_fp, None);
+                    requeue_unsent_content(fs, source, &new_fp, None);
                     db.push_queue_finalize_success(&job.filepath, now_ms());
+                    requeue_edit_missed_by_rename(fs, source, &new_fp, None);
                     db.push_notify().notify_one();
                 }
                 Err(ApiError::Rejected { status, body }) => {
-                    db.push_queue_poison(&job.filepath, status, &body, now_ms());
-                    tracing::warn!(filepath = %job.filepath, status, "push: rename poisoned");
+                    reject_rename(fs, &job.filepath, &new_fp, status, &body);
                 }
                 Err(e) => {
                     let bo = backoff_ms(job.attempt);
@@ -469,11 +529,11 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
 /// through, queue the content under the new path.
 fn requeue_unsent_content(
     fs: &Arc<SupermemoryFs>,
-    job: &crate::cache::db::PushJob,
+    ino: Option<u64>,
     new_fp: &str,
     remote_id: Option<&str>,
 ) {
-    let Some(ino) = job.content_ino else {
+    let Some(ino) = ino else {
         return;
     };
     let db = fs.db();
@@ -485,6 +545,18 @@ fn requeue_unsent_content(
     }
     tracing::debug!(filepath = %new_fp, "push: queueing content that was waiting behind a rename");
     db.push_queue_upsert(new_fp, PushOp::Update, Some(ino), None, remote_id, now_ms());
+}
+
+/// An edit made while the rename was finishing is skipped by `push_queue_edit`.
+fn requeue_edit_missed_by_rename(
+    fs: &Arc<SupermemoryFs>,
+    ino: Option<u64>,
+    new_fp: &str,
+    remote_id: Option<&str>,
+) {
+    if ino.is_some_and(|ino| !fs.db().has_pending_push(ino)) {
+        requeue_unsent_content(fs, ino, new_fp, remote_id);
+    }
 }
 
 async fn process_binary_upload(
@@ -507,6 +579,7 @@ async fn process_binary_upload(
     // An existing document is replaced in place; create would collide with its own path.
     if let Some(remote_id) = job.remote_id.as_deref() {
         wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
+        db.take_over_document(ino, remote_id);
         match api
             .update_document_multipart(remote_id, content, &job.filepath, &mime, &filename)
             .await
