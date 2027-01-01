@@ -681,7 +681,7 @@ impl Db {
             return false;
         }
 
-        if unsent_renames(&conn, new_fp) != (false, false) || is_being_sent(&conn, new_fp) {
+        if unsent_renames(&conn, new_fp) != (false, false) || has_unfinished_work(&conn, new_fp) {
             let ino: Option<i64> = conn
                 .query_row(
                     "SELECT content_ino FROM push_queue WHERE filepath = ?1",
@@ -1075,9 +1075,12 @@ fn take_over_document(conn: &Connection, ino: i64, remote_id: &str) {
     );
 }
 
-fn is_being_sent(conn: &Connection, filepath: &str) -> bool {
+/// Replacing such a row would lose a delete, or let the job in progress remove the new upload.
+fn has_unfinished_work(conn: &Connection, filepath: &str) -> bool {
     conn.query_row(
-        "SELECT inflight_started_at IS NOT NULL FROM push_queue WHERE filepath = ?1",
+        "SELECT inflight_started_at IS NOT NULL
+             OR (op = 'delete' AND remote_id IS NOT NULL AND poisoned = 0)
+           FROM push_queue WHERE filepath = ?1",
         [filepath],
         |r| r.get(0),
     )
