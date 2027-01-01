@@ -2096,7 +2096,7 @@ impl FileSystem for SupermemoryFs {
         });
 
         // All DB work in a block so conn/tx are dropped before any .await.
-        let (src_ino, did_overwrite, dst_remote_id) = {
+        let (src_ino, overwritten_ino, dst_remote_id) = {
             let conn = self.db.conn.lock();
 
             // Find source.
@@ -2128,7 +2128,7 @@ impl FileSystem for SupermemoryFs {
                     |r| r.get(0),
                 )
                 .ok();
-            let mut did_overwrite = false;
+            let mut overwritten_ino: Option<u64> = None;
             let mut dst_remote_id: Option<String> = None;
 
             let src_mode: i64 = conn
@@ -2193,7 +2193,7 @@ impl FileSystem for SupermemoryFs {
                     .map_err(sql_err)?;
                 tx.execute("DELETE FROM fs_inode WHERE ino = ?1", [dst_ino])
                     .map_err(sql_err)?;
-                did_overwrite = true;
+                overwritten_ino = Some(dst_ino as u64);
             }
 
             let now = Timestamp::now();
@@ -2233,7 +2233,7 @@ impl FileSystem for SupermemoryFs {
 
             tx.commit().map_err(sql_err)?;
 
-            (src_ino, did_overwrite, dst_remote_id)
+            (src_ino, overwritten_ino, dst_remote_id)
         }; // conn + tx dropped here
 
         {
@@ -2274,14 +2274,15 @@ impl FileSystem for SupermemoryFs {
                         "retargeted pending create across rename"
                     );
                 } else {
-                    if did_overwrite {
+                    if let Some(overwritten_ino) = overwritten_ino {
                         if let Some(dst_fp) = dst_filepath_for_delete.as_deref() {
+                            let last_name = self.db.name_count(overwritten_ino) == 0;
                             self.db.push_queue_upsert(
                                 dst_fp,
                                 super::db::PushOp::Delete,
                                 None,
                                 None,
-                                None,
+                                dst_remote_id.as_deref().filter(|_| last_name),
                                 now_ms(),
                             );
                             tracing::debug!(filepath = %dst_fp, "enqueued push (rename overwrote)");

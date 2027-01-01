@@ -347,9 +347,33 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
         }
 
         PushOp::Delete => {
-            let result = match job.remote_id.as_deref() {
-                Some(rid) => api.delete_documents_by_ids(&[rid]).await,
-                None => api.delete_documents(&job.filepath).await,
+            let found = match job.remote_id.clone() {
+                Some(id) => Ok(vec![id]),
+                None => api.document_ids_at(&job.filepath).await,
+            };
+            let result = match found {
+                Ok(ids) => {
+                    if ids
+                        .iter()
+                        .any(|id| db.has_unsent_upload_to(id, &job.filepath))
+                    {
+                        let bo = backoff_ms(job.attempt);
+                        db.push_queue_finalize_failure(
+                            &job.filepath,
+                            "document has an unsent upload",
+                            now_ms(),
+                            bo,
+                        );
+                        return;
+                    }
+                    let unused: Vec<&str> = ids
+                        .iter()
+                        .filter(|id| !db.belongs_to_a_file(id))
+                        .map(String::as_str)
+                        .collect();
+                    api.delete_documents_by_ids(&unused).await
+                }
+                Err(e) => Err(e),
             };
             match result {
                 Ok(r) => {

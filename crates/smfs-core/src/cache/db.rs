@@ -216,6 +216,40 @@ impl Db {
         .unwrap_or(false)
     }
 
+    pub(crate) fn name_count(&self, ino: u64) -> i64 {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM fs_dentry WHERE ino = ?1",
+            [ino as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// On a failed lookup the answer is yes, so a delete never goes out on a guess.
+    pub(crate) fn belongs_to_a_file(&self, remote_id: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM fs_remote r JOIN fs_inode i ON i.ino = r.ino
+              WHERE r.remote_id = ?1",
+            [remote_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(true)
+    }
+
+    pub(crate) fn has_unsent_upload_to(&self, remote_id: &str, except_filepath: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM push_queue
+              WHERE poisoned = 0 AND remote_id = ?1 AND filepath <> ?2
+                AND op IN ('create', 'update', 'upload_binary')",
+            [remote_id, except_filepath],
+            |r| r.get(0),
+        )
+        .unwrap_or(true)
+    }
+
     pub(crate) fn create_attempted(&self, ino: u64) -> bool {
         self.sync_meta_get(&create_attempt_key(ino)).is_some()
     }
