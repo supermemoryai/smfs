@@ -98,7 +98,11 @@ impl Server {
                 let wanted = body["filepath"].as_str();
                 let list: Vec<Value> = docs
                     .iter()
-                    .filter(|(_, d)| wanted.is_none_or(|w| w == d.path))
+                    .filter(|(_, d)| {
+                        wanted.is_none_or(|w| {
+                            w == d.path || w.ends_with('/') && d.path.starts_with(w)
+                        })
+                    })
                     .map(|(id, d)| render(id, d))
                     .collect();
                 let total = list.len();
@@ -375,4 +379,213 @@ async fn name_reused_by_an_atomic_save() {
     write_new(&m.fs, "tmp", NEW).await;
     m.fs.rename(ROOT, "tmp", ROOT, "notes.md").await.unwrap();
     m.assert_settles_to(BOTH).await;
+}
+
+async fn write_at(fs: &SupermemoryFs, dir: u64, name: &str, content: &str) {
+    let (_, file) = fs.create_file(dir, name, 0o644, 0, 0).await.unwrap();
+    file.write(0, content.as_bytes()).await.unwrap();
+    file.flush().await.unwrap();
+}
+
+/// Every file under the root, except the virtual profile.
+async fn tree(fs: &SupermemoryFs) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut dirs = vec![(ROOT, String::new())];
+    while let Some((ino, path)) = dirs.pop() {
+        for entry in fs.readdir_plus(ino).await.unwrap().unwrap() {
+            let path = format!("{path}/{}", entry.name);
+            if path == "/profile.md" {
+                continue;
+            }
+            if entry.attr.is_directory() {
+                dirs.push((entry.attr.ino, path));
+                continue;
+            }
+            let file = fs.open(entry.attr.ino, 0).await.unwrap();
+            let bytes = file.read(0, entry.attr.size as usize).await.unwrap();
+            found.insert(path, String::from_utf8(bytes).unwrap());
+        }
+    }
+    found
+}
+
+fn paths(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.to_string()))
+        .collect()
+}
+
+impl Mount {
+    /// `/docs/a.md` and `/docs/sub/b.md`, uploaded. `pulled` also lets a pull see them.
+    async fn with_folder(pulled: bool, patch_delay: Duration) -> (Self, u64) {
+        let m = Mount::synced(patch_delay).await;
+        m.fs.unlink(ROOT, "notes.md").await.unwrap();
+        let docs = m.fs.mkdir(ROOT, "docs", 0o755, 0, 0).await.unwrap().ino;
+        let sub = m.fs.mkdir(docs, "sub", 0o755, 0, 0).await.unwrap().ino;
+        write_at(&m.fs, docs, "a.md", "A").await;
+        write_at(&m.fs, sub, "b.md", "B").await;
+        drain(&m.fs).await;
+        if pulled {
+            m.fs.pull_once().await.unwrap();
+        }
+        (m, docs)
+    }
+
+    async fn assert_tree(self, files: &[(&str, &str)]) {
+        drain(&self.fs).await;
+        self.fs.pull_once().await.unwrap();
+        super::scan::deletion_scan(&self.fs).await.unwrap();
+        let _ = self.stop.send(true);
+        let _ = self.worker.await;
+        assert_eq!(
+            (self.server.files(), tree(&self.fs).await),
+            (paths(files), paths(files))
+        );
+    }
+}
+
+const MOVED: &[(&str, &str)] = &[("/archive/a.md", "A"), ("/archive/sub/b.md", "B")];
+
+#[tokio::test]
+async fn folder_renamed_after_a_pull() {
+    let (m, _) = Mount::with_folder(true, Duration::ZERO).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    m.assert_tree(MOVED).await;
+}
+
+#[tokio::test]
+async fn folder_renamed_before_a_pull() {
+    let (m, _) = Mount::with_folder(false, Duration::ZERO).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    m.assert_tree(MOVED).await;
+}
+
+/// Only the file itself is renamed.
+#[tokio::test]
+async fn folder_file_renamed_inside_it() {
+    let (m, docs) = Mount::with_folder(false, Duration::ZERO).await;
+    m.fs.rename(docs, "a.md", docs, "c.md").await.unwrap();
+    m.assert_tree(&[("/docs/c.md", "A"), ("/docs/sub/b.md", "B")])
+        .await;
+}
+
+#[tokio::test]
+async fn folder_renamed_with_an_unsent_edit() {
+    let (m, docs) = Mount::with_folder(true, Duration::ZERO).await;
+    let ino = m.fs.lookup(docs, "a.md").await.unwrap().unwrap().ino;
+    let file = m.fs.open(ino, 0).await.unwrap();
+    file.write(0, b"edited").await.unwrap();
+    file.flush().await.unwrap();
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    m.assert_tree(&[("/archive/a.md", "edited"), ("/archive/sub/b.md", "B")])
+        .await;
+}
+
+#[tokio::test]
+async fn folder_renamed_with_an_unsent_new_file() {
+    let (m, docs) = Mount::with_folder(true, Duration::ZERO).await;
+    write_at(&m.fs, docs, "new.md", "N").await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    m.assert_tree(&[
+        ("/archive/a.md", "A"),
+        ("/archive/new.md", "N"),
+        ("/archive/sub/b.md", "B"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn folder_name_reused() {
+    let (m, _) = Mount::with_folder(true, Duration::ZERO).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    let docs = m.fs.mkdir(ROOT, "docs", 0o755, 0, 0).await.unwrap().ino;
+    write_at(&m.fs, docs, "a.md", NEW).await;
+    m.assert_tree(&[
+        ("/archive/a.md", "A"),
+        ("/archive/sub/b.md", "B"),
+        ("/docs/a.md", NEW),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn folder_renamed_twice_while_the_first_is_in_flight() {
+    let (m, _) = Mount::with_folder(true, Duration::from_secs(1)).await;
+    m.fs.rename(ROOT, "docs", ROOT, "tmp").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    m.fs.rename(ROOT, "tmp", ROOT, "archive").await.unwrap();
+    m.assert_tree(MOVED).await;
+}
+
+#[tokio::test]
+async fn folder_moved_into_another_folder() {
+    let (m, _) = Mount::with_folder(true, Duration::ZERO).await;
+    let old = m.fs.mkdir(ROOT, "old", 0o755, 0, 0).await.unwrap().ino;
+    m.fs.rename(ROOT, "docs", old, "docs").await.unwrap();
+    m.assert_tree(&[("/old/docs/a.md", "A"), ("/old/docs/sub/b.md", "B")])
+        .await;
+}
+
+/// A pull that lands before the renames go out must not move the files back.
+#[tokio::test]
+async fn folder_pulled_while_its_renames_are_in_flight() {
+    let (m, _) = Mount::with_folder(false, Duration::from_secs(1)).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    m.fs.pull_once().await.unwrap();
+    m.assert_tree(MOVED).await;
+}
+
+#[tokio::test]
+async fn folder_deleted_right_after_the_rename() {
+    let (m, docs) = Mount::with_folder(true, Duration::ZERO).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    m.fs.unlink(docs, "a.md").await.unwrap();
+    m.assert_tree(&[("/archive/sub/b.md", "B")]).await;
+}
+
+/// More files than the worker sends at once.
+#[tokio::test]
+async fn folder_with_many_files() {
+    let (m, docs) = Mount::with_folder(true, Duration::ZERO).await;
+    for n in 0..30 {
+        write_at(&m.fs, docs, &format!("{n}.md"), &format!("text {n}")).await;
+    }
+    drain(&m.fs).await;
+    m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    drain(&m.fs).await;
+    let files = m.server.files();
+    assert_eq!(files.len(), 32);
+    assert!(files.keys().all(|path| path.starts_with("/archive/")));
+}
+
+/// An editor can keep a file open across a rename and save it afterwards.
+async fn saved_through_an_open_handle(rename_folder: bool) -> Mount {
+    let (m, docs) = Mount::with_folder(true, Duration::ZERO).await;
+    let ino = m.fs.lookup(docs, "a.md").await.unwrap().unwrap().ino;
+    let file = m.fs.open(ino, 0).await.unwrap();
+    if rename_folder {
+        m.fs.rename(ROOT, "docs", ROOT, "archive").await.unwrap();
+    } else {
+        m.fs.rename(docs, "a.md", docs, "c.md").await.unwrap();
+    }
+    drain(&m.fs).await;
+    file.write(0, b"saved later").await.unwrap();
+    file.flush().await.unwrap();
+    m
+}
+
+#[tokio::test]
+async fn folder_renamed_while_a_file_is_open() {
+    let m = saved_through_an_open_handle(true).await;
+    m.assert_tree(&[("/archive/a.md", "saved later"), ("/archive/sub/b.md", "B")])
+        .await;
+}
+
+#[tokio::test]
+async fn file_renamed_while_it_is_open() {
+    let m = saved_through_an_open_handle(false).await;
+    m.assert_tree(&[("/docs/c.md", "saved later"), ("/docs/sub/b.md", "B")])
+        .await;
 }

@@ -33,7 +33,6 @@ pub struct SqliteFile {
     pub(crate) db: Arc<Db>,
     pub(crate) ino: u64,
     pub(crate) api: Option<Arc<crate::api::ApiClient>>,
-    pub(crate) filepath: Option<String>,
 }
 
 #[async_trait]
@@ -287,7 +286,8 @@ impl crate::vfs::File for SqliteFile {
         if self.api.is_none() || self.db.get_dirty_since(self.ino).is_none() {
             return Ok(());
         }
-        let Some(filepath) = &self.filepath else {
+        // Looked up now: the file or a folder above it may have been renamed since it was opened.
+        let Some(filepath) = self.db.resolve_filepath(self.ino) else {
             return Ok(());
         };
 
@@ -313,7 +313,7 @@ impl crate::vfs::File for SqliteFile {
         };
 
         self.db.push_queue_edit(
-            filepath,
+            &filepath,
             op,
             self.ino,
             existing_remote_id.as_deref(),

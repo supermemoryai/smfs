@@ -158,6 +158,40 @@ impl Db {
         )
     }
 
+    /// The path an inode has now, or None if it was deleted.
+    pub(crate) fn resolve_filepath(&self, ino: u64) -> Option<String> {
+        if ino == ROOT_INO {
+            return Some("/".to_string());
+        }
+
+        let conn = self.conn.lock();
+        let mut parts = Vec::new();
+        let mut current = ino;
+
+        loop {
+            if current == ROOT_INO {
+                break;
+            }
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT name, parent_ino FROM fs_dentry WHERE ino = ?1",
+                    [current as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            match row {
+                Some((name, parent_ino)) => {
+                    parts.push(name);
+                    current = parent_ino as u64;
+                }
+                None => return None,
+            }
+        }
+
+        parts.reverse();
+        Some(format!("/{}", parts.join("/")))
+    }
+
     /// Look up the remote document ID for an inode, if one has been stored.
     pub(crate) fn get_remote_id(&self, ino: u64) -> Option<String> {
         let conn = self.conn.lock();
