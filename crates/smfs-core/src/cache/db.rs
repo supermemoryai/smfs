@@ -347,8 +347,61 @@ impl Db {
         .unwrap_or(true)
     }
 
-    pub(crate) fn take_over_document(&self, ino: u64, remote_id: &str) {
-        take_over_document(&self.conn.lock(), ino as i64, remote_id);
+    /// The server can list a new document before its upload has returned the ID.
+    pub(crate) fn is_upload_of_another_file(
+        &self,
+        filepath: &str,
+        remote_id: &str,
+        ino: u64,
+    ) -> bool {
+        let uploading: Option<i64> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT content_ino FROM push_queue
+                  WHERE filepath = ?1 AND remote_id IS NULL AND op IN ('create', 'upload_binary')",
+                [filepath],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+        };
+        uploading.map(|n| n as u64).is_some_and(|other| {
+            other != ino
+                && self
+                    .document_create_id(other)
+                    .is_ok_and(|id| id == remote_id)
+        })
+    }
+
+    /// The file is gone, so sending this row would upload an empty document.
+    pub(crate) fn push_queue_skip_upload(&self, job: &PushJob, ino: u64, now_ms: i64) {
+        if job.remote_id.is_none() && self.create_attempted(ino) {
+            if let Ok(id) = self.document_create_id(ino) {
+                self.push_queue_set_remote_id(&job.filepath, &id);
+            }
+        }
+        self.push_queue_finalize_success(&job.filepath, now_ms);
+        self.push_notify.notify_one();
+    }
+
+    /// Two files uploading into one document would overwrite each other, so only its owner may.
+    pub(crate) fn claim_document(&self, filepath: &str, ino: u64, remote_id: &str) -> bool {
+        let conn = self.conn.lock();
+        take_over_document(&conn, ino as i64, remote_id);
+        let taken: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM fs_remote WHERE remote_id = ?1 AND ino <> ?2",
+                rusqlite::params![remote_id, ino as i64],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if taken {
+            let _ = conn.execute(
+                "UPDATE push_queue SET remote_id = NULL WHERE filepath = ?1",
+                [filepath],
+            );
+        }
+        !taken
     }
 
     pub(crate) fn has_unsent_rename_to(&self, filepath: &str) -> bool {
@@ -628,7 +681,7 @@ impl Db {
             return false;
         }
 
-        if unsent_renames(&conn, new_fp) != (false, false) {
+        if unsent_renames(&conn, new_fp) != (false, false) || is_being_sent(&conn, new_fp) {
             let ino: Option<i64> = conn
                 .query_row(
                     "SELECT content_ino FROM push_queue WHERE filepath = ?1",
@@ -1020,6 +1073,15 @@ fn take_over_document(conn: &Connection, ino: i64, remote_id: &str) {
                          AND EXISTS (SELECT 1 FROM fs_inode WHERE ino = ?1)",
         rusqlite::params![ino, remote_id],
     );
+}
+
+fn is_being_sent(conn: &Connection, filepath: &str) -> bool {
+    conn.query_row(
+        "SELECT inflight_started_at IS NOT NULL FROM push_queue WHERE filepath = ?1",
+        [filepath],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
 }
 
 fn create_attempt_key(ino: u64) -> String {

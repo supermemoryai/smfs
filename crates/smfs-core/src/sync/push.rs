@@ -239,7 +239,7 @@ fn reject_rename(fs: &Arc<SupermemoryFs>, old_fp: &str, new_fp: &str, status: u1
     }
 }
 
-async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
+async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob) {
     let api = fs.api().expect("push worker requires api");
     let db = fs.db();
 
@@ -250,6 +250,17 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            if !db.file_exists(ino) {
+                db.push_queue_skip_upload(&job, ino, now_ms());
+                return;
+            }
+            if job
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| !db.claim_document(&job.filepath, ino, id))
+            {
+                job.remote_id = None;
+            }
             fs.downloads().forget(ino);
             // Watermark before content: a write in between stays dirty and is pushed again.
             let dirty_at_read = db.get_dirty_since(ino);
@@ -271,7 +282,6 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 // processing — PATCHing a doc mid-pipeline silently drops
                 // the content update.
                 wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
-                db.take_over_document(ino, remote_id);
 
                 let req = UpdateDocumentReq {
                     filepath: Some(job.filepath.clone()),
@@ -383,6 +393,17 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            if !db.file_exists(ino) {
+                db.push_queue_skip_upload(&job, ino, now_ms());
+                return;
+            }
+            if job
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| !db.claim_document(&job.filepath, ino, id))
+            {
+                job.remote_id = None;
+            }
             fs.downloads().forget(ino);
             let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
@@ -579,7 +600,6 @@ async fn process_binary_upload(
     // An existing document is replaced in place; create would collide with its own path.
     if let Some(remote_id) = job.remote_id.as_deref() {
         wait_until_done(api, remote_id, WAIT_DONE_MAX).await;
-        db.take_over_document(ino, remote_id);
         match api
             .update_document_multipart(remote_id, content, &job.filepath, &mime, &filename)
             .await

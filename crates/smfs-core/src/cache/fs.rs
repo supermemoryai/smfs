@@ -419,7 +419,9 @@ impl SupermemoryFs {
         // If something with this filename already exists (from a prior unmapped
         // pull), attach the remote_id to that inode rather than creating a dup.
         if let Some(ino) = self.occupant(parent_ino, dir, filename, &doc.id)? {
-            if self.db.has_unsent_rename_to(filepath) {
+            if self.db.has_unsent_rename_to(filepath)
+                || self.db.is_upload_of_another_file(filepath, &doc.id, ino)
+            {
                 return Ok(ReconcileOutcome::SkippedDirty);
             }
             // Attach remote_id even on skip so the queued push promotes
