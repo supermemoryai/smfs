@@ -260,6 +260,54 @@ impl Db {
         .unwrap_or(false)
     }
 
+    /// The row at the old path can hold the delete of the file this one replaced, so it stays.
+    pub(crate) fn push_queue_rename(
+        &self,
+        old_fp: &str,
+        new_fp: &str,
+        ino: u64,
+        content_ino: Option<u64>,
+        remote_id: Option<&str>,
+        now_ms: i64,
+    ) {
+        let moved_on = {
+            let conn = self.conn.lock();
+            let delete_waiting: bool = conn
+                .query_row(
+                    "SELECT poisoned = 0 AND (op = 'delete' OR pending_op = 'delete')
+                       FROM push_queue WHERE filepath = ?1",
+                    [old_fp],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            delete_waiting
+                && conn
+                    .execute(
+                        "UPDATE push_queue
+                            SET rename_to = CASE WHEN op = 'rename' THEN ?1 ELSE rename_to END,
+                                pending_rename_to = CASE WHEN op = 'rename'
+                                                    THEN pending_rename_to ELSE ?1 END
+                          WHERE poisoned = 0 AND filepath <> ?2
+                            AND ((op = 'rename' AND remote_id = ?3)
+                              OR (op <> 'rename' AND pending_op = 'rename'
+                                  AND (content_ino = ?4 OR pending_content_ino = ?4)))",
+                        rusqlite::params![new_fp, old_fp, remote_id, ino as i64],
+                    )
+                    .unwrap_or(0)
+                    > 0
+        };
+        if !moved_on {
+            self.push_queue_upsert(
+                old_fp,
+                PushOp::Rename,
+                content_ino,
+                Some(new_fp),
+                remote_id,
+                now_ms,
+            );
+        }
+    }
+
     /// A file deleted before its rename went out: that queue row deletes its document instead.
     pub(crate) fn push_queue_delete_file(
         &self,

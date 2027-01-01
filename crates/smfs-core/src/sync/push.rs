@@ -503,6 +503,9 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
                 sent_fp = &queued_fp;
                 renamed = rename_document(api, &remote_id, sent_fp).await;
             }
+            if renamed.is_ok() {
+                wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
+            }
             if renamed.is_ok()
                 && job.attempt < RENAME_AGAIN_MAX
                 && fs.rename_target(&remote_id, sent_fp) != *sent_fp
@@ -514,7 +517,6 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
             match renamed {
                 Ok(()) => {
                     tracing::debug!(old = %job.filepath, new = %new_fp, remote_id, "push: rename ok");
-                    wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
                     let source = renamed_file(db, &job, &remote_id);
                     requeue_unsent_content(fs, source, &new_fp, Some(&remote_id));
                     fs.remove_error_sibling(&new_fp);

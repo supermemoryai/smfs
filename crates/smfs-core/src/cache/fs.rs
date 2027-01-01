@@ -2322,11 +2322,11 @@ impl FileSystem for SupermemoryFs {
                     let source = (remote_id.is_some()
                         || self.db.get_dirty_since(src_ino as u64).is_some())
                     .then_some(src_ino as u64);
-                    self.db.push_queue_upsert(
+                    self.db.push_queue_rename(
                         old_fp,
-                        super::db::PushOp::Rename,
+                        new_fp,
+                        src_ino as u64,
                         source,
-                        Some(new_fp),
                         remote_id.as_deref(),
                         now_ms(),
                     );
