@@ -125,6 +125,15 @@ impl SupermemoryFs {
         Some(format!("/{}", parts.join("/")))
     }
 
+    /// Where a renamed document belongs now: its file may have moved again since this was queued.
+    pub(crate) fn rename_target(&self, remote_id: &str, queued: &str) -> String {
+        self.db
+            .ino_by_remote_id(remote_id)
+            .filter(|ino| self.db.name_count(*ino) == 1)
+            .and_then(|ino| self.resolve_filepath(ino))
+            .unwrap_or_else(|| queued.to_string())
+    }
+
     /// Ensure a directory path exists in the cache, creating intermediate dirs as needed.
     /// Returns the inode of the deepest directory.
     fn ensure_dirs(&self, path: &str) -> VfsResult<u64> {
@@ -357,6 +366,9 @@ impl SupermemoryFs {
                 if !from_pull {
                     return Ok(ReconcileOutcome::DeferredProcessing);
                 }
+                if self.db.is_leaving_its_path(&doc.id) {
+                    return Ok(ReconcileOutcome::SkippedDirty);
+                }
                 let parent_ino = self.ensure_dirs(dir)?;
                 self.occupant(parent_ino, dir, filename, &doc.id)?;
                 self.apply_rename_to(existing_ino, dir, filename)?;
@@ -398,12 +410,20 @@ impl SupermemoryFs {
             }
             return Ok(ReconcileOutcome::DeferredProcessing);
         }
+        if self.db.is_leaving_its_path(&doc.id) {
+            return Ok(ReconcileOutcome::SkippedDirty);
+        }
 
         let parent_ino = self.ensure_dirs(dir)?;
 
         // If something with this filename already exists (from a prior unmapped
         // pull), attach the remote_id to that inode rather than creating a dup.
         if let Some(ino) = self.occupant(parent_ino, dir, filename, &doc.id)? {
+            if self.db.has_unsent_rename_to(filepath)
+                || self.db.is_upload_of_another_file(filepath, &doc.id, ino)
+            {
+                return Ok(ReconcileOutcome::SkippedDirty);
+            }
             // Attach remote_id even on skip so the queued push promotes
             // Create→Update instead of POSTing a duplicate.
             if let Some(dirty_since) = self.db.get_dirty_since(ino) {
@@ -1852,7 +1872,8 @@ impl FileSystem for SupermemoryFs {
                 |r| r.get(0),
             )
             .map_err(sql_err)?;
-        if nlink <= 0 {
+        let last_name = nlink <= 0;
+        if last_name {
             tx.execute("DELETE FROM fs_data WHERE ino = ?1", [child_ino])
                 .map_err(sql_err)?;
             tx.execute("DELETE FROM fs_symlink WHERE ino = ?1", [child_ino])
@@ -1873,14 +1894,23 @@ impl FileSystem for SupermemoryFs {
         // Push delete to API via the push queue (durable, coalescing).
         if self.api.is_some() {
             if let Some(fp) = filepath_for_api {
-                self.db.push_queue_upsert(
-                    &fp,
-                    super::db::PushOp::Delete,
-                    None,
-                    None,
-                    remote_id.as_deref(),
-                    now_ms(),
-                );
+                if last_name {
+                    self.db.push_queue_delete_file(
+                        &fp,
+                        child_ino as u64,
+                        remote_id.as_deref(),
+                        now_ms(),
+                    );
+                } else {
+                    self.db.push_queue_upsert(
+                        &fp,
+                        super::db::PushOp::Delete,
+                        None,
+                        None,
+                        remote_id.as_deref(),
+                        now_ms(),
+                    );
+                }
                 tracing::debug!(filepath = %fp, "enqueued push (delete)");
             }
         }
@@ -2096,7 +2126,7 @@ impl FileSystem for SupermemoryFs {
         });
 
         // All DB work in a block so conn/tx are dropped before any .await.
-        let (src_ino, did_overwrite, dst_remote_id) = {
+        let (src_ino, overwritten_ino, dst_remote_id) = {
             let conn = self.db.conn.lock();
 
             // Find source.
@@ -2128,7 +2158,7 @@ impl FileSystem for SupermemoryFs {
                     |r| r.get(0),
                 )
                 .ok();
-            let mut did_overwrite = false;
+            let mut overwritten_ino: Option<u64> = None;
             let mut dst_remote_id: Option<String> = None;
 
             let src_mode: i64 = conn
@@ -2193,7 +2223,7 @@ impl FileSystem for SupermemoryFs {
                     .map_err(sql_err)?;
                 tx.execute("DELETE FROM fs_inode WHERE ino = ?1", [dst_ino])
                     .map_err(sql_err)?;
-                did_overwrite = true;
+                overwritten_ino = Some(dst_ino as u64);
             }
 
             let now = Timestamp::now();
@@ -2233,7 +2263,7 @@ impl FileSystem for SupermemoryFs {
 
             tx.commit().map_err(sql_err)?;
 
-            (src_ino, did_overwrite, dst_remote_id)
+            (src_ino, overwritten_ino, dst_remote_id)
         }; // conn + tx dropped here
 
         {
@@ -2274,14 +2304,13 @@ impl FileSystem for SupermemoryFs {
                         "retargeted pending create across rename"
                     );
                 } else {
-                    if did_overwrite {
+                    if let Some(overwritten_ino) = overwritten_ino {
                         if let Some(dst_fp) = dst_filepath_for_delete.as_deref() {
-                            self.db.push_queue_upsert(
+                            let last_name = self.db.name_count(overwritten_ino) == 0;
+                            self.db.push_queue_delete_file(
                                 dst_fp,
-                                super::db::PushOp::Delete,
-                                None,
-                                None,
-                                None,
+                                overwritten_ino,
+                                dst_remote_id.as_deref().filter(|_| last_name),
                                 now_ms(),
                             );
                             tracing::debug!(filepath = %dst_fp, "enqueued push (rename overwrote)");
@@ -2290,15 +2319,14 @@ impl FileSystem for SupermemoryFs {
                     let remote_id = self.db.get_remote_id(src_ino as u64);
                     // An unsent edit was queued for the old path: keep the inode on this
                     // row so the worker uploads it after the rename.
-                    let unsent = self
-                        .db
-                        .get_dirty_since(src_ino as u64)
-                        .map(|_| src_ino as u64);
-                    self.db.push_queue_upsert(
+                    let source = (remote_id.is_some()
+                        || self.db.get_dirty_since(src_ino as u64).is_some())
+                    .then_some(src_ino as u64);
+                    self.db.push_queue_rename(
                         old_fp,
-                        super::db::PushOp::Rename,
-                        unsent,
-                        Some(new_fp),
+                        new_fp,
+                        src_ino as u64,
+                        source,
                         remote_id.as_deref(),
                         now_ms(),
                     );

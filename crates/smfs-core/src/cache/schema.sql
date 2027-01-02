@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS push_queue (
     pending_op           TEXT,
     pending_content_ino  INTEGER,
     pending_rename_to    TEXT,
+    next_content_ino     INTEGER,           -- upload waiting behind a rename held in pending_*
     last_error           TEXT,
     attempt              INTEGER NOT NULL DEFAULT 0,
     updated_at           INTEGER NOT NULL,

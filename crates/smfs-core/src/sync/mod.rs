@@ -19,6 +19,8 @@
 
 pub mod pull;
 pub mod push;
+#[cfg(test)]
+mod rename_tests;
 pub mod scan;
 
 use std::sync::Arc;

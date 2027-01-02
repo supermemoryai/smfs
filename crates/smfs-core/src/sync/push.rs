@@ -183,8 +183,20 @@ pub async fn run_push_worker(fs: Arc<SupermemoryFs>, mut shutdown: watch::Receiv
 /// localhost (typical 2-4s) and still bounded enough for production.
 const WAIT_DONE_MAX: Duration = Duration::from_secs(30);
 
-fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, status: u16, body: &str) {
-    fs.db().push_queue_poison(filepath, status, body, now_ms());
+/// The edit counts as made now: our own rename can move the server's timestamp past it, and a pull would undo it.
+fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, ino: u64, status: u16, body: &str) {
+    let now = now_ms();
+    if !fs.db().push_queue_reject(filepath, status, body, now) {
+        fs.db().push_notify().notify_one();
+        return;
+    }
+    if fs
+        .db()
+        .get_dirty_since(ino)
+        .is_some_and(|since| since < now)
+    {
+        fs.db().set_dirty_since(ino, Some(now));
+    }
     let reason = format!(
         "smfs: server rejected this file (HTTP {}).\n\nreason: {}\n\nTo retry, delete this error file and re-copy the source.\n",
         status, body
@@ -197,7 +209,48 @@ fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, status: u16, bod
     }
 }
 
-async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
+const RENAME_AGAIN_MAX: i64 = 3;
+
+/// A save can replace the file while its rename is going out; the document goes to the new one.
+fn renamed_file(
+    db: &crate::cache::db::Db,
+    job: &crate::cache::db::PushJob,
+    remote_id: &str,
+) -> Option<u64> {
+    job.content_ino
+        .filter(|ino| db.file_exists(*ino))
+        .or_else(|| db.ino_by_remote_id(remote_id))
+}
+
+async fn rename_document(
+    api: &crate::api::ApiClient,
+    remote_id: &str,
+    filepath: &str,
+) -> Result<(), ApiError> {
+    let req = UpdateDocumentReq {
+        filepath: Some(filepath.to_string()),
+        content: None,
+        metadata: None,
+    };
+    api.update_document(remote_id, &req).await
+}
+
+/// Tell the user the server refused the new name, and let the file now at the old path go ahead.
+fn reject_rename(fs: &Arc<SupermemoryFs>, old_fp: &str, new_fp: &str, status: u16, body: &str) {
+    fs.db().push_queue_reject(old_fp, status, body, now_ms());
+    fs.db().push_notify().notify_one();
+    let reason = format!(
+        "smfs: server rejected this file name (HTTP {status}).\n\nreason: {body}\n\nThe server still has this file as {old_fp}. Rename it to a name the server accepts, for example one with an extension. Until then a new {old_fp} can't sync.\n"
+    );
+    let sibling = format!("{new_fp}.smfs-error.txt");
+    if let Err(e) = fs.create_derived_sibling(&sibling, &reason) {
+        tracing::warn!(old = %old_fp, sibling, error = %e, "push: failed to write error sibling");
+    } else {
+        tracing::warn!(old = %old_fp, new = %new_fp, status, "push: rename rejected; error sibling written");
+    }
+}
+
+async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob) {
     let api = fs.api().expect("push worker requires api");
     let db = fs.db();
 
@@ -208,6 +261,17 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            if !db.file_exists(ino) {
+                db.push_queue_skip_upload(&job, ino, now_ms());
+                return;
+            }
+            if job
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| !db.claim_document(&job.filepath, ino, id))
+            {
+                job.remote_id = None;
+            }
             fs.downloads().forget(ino);
             // Watermark before content: a write in between stays dirty and is pushed again.
             let dirty_at_read = db.get_dirty_since(ino);
@@ -254,7 +318,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                         db.push_notify().notify_one();
                     }
                     Err(ApiError::Rejected { status, body }) => {
-                        poison_with_sibling(fs, &job.filepath, status, &body);
+                        poison_with_sibling(fs, &job.filepath, ino, status, &body);
                     }
                     Err(e) => {
                         let bo = backoff_ms(job.attempt);
@@ -323,7 +387,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                     }
                     Err(ApiError::Rejected { status, body }) => {
                         db.set_create_attempted(ino, false);
-                        poison_with_sibling(fs, &job.filepath, status, &body);
+                        poison_with_sibling(fs, &job.filepath, ino, status, &body);
                     }
                     Err(e) => {
                         let bo = backoff_ms(job.attempt);
@@ -340,6 +404,17 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
                 db.push_queue_drop(&job.filepath);
                 return;
             };
+            if !db.file_exists(ino) {
+                db.push_queue_skip_upload(&job, ino, now_ms());
+                return;
+            }
+            if job
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| !db.claim_document(&job.filepath, ino, id))
+            {
+                job.remote_id = None;
+            }
             fs.downloads().forget(ino);
             let dirty_at_read = db.get_dirty_since(ino);
             let content = db.read_all_content(ino);
@@ -347,9 +422,33 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
         }
 
         PushOp::Delete => {
-            let result = match job.remote_id.as_deref() {
-                Some(rid) => api.delete_documents_by_ids(&[rid]).await,
-                None => api.delete_documents(&job.filepath).await,
+            let found = match job.remote_id.clone() {
+                Some(id) => Ok(vec![id]),
+                None => api.document_ids_at(&job.filepath).await,
+            };
+            let result = match found {
+                Ok(ids) => {
+                    if ids
+                        .iter()
+                        .any(|id| db.has_unsent_upload_to(id, &job.filepath))
+                    {
+                        let bo = backoff_ms(job.attempt);
+                        db.push_queue_finalize_failure(
+                            &job.filepath,
+                            "document has an unsent upload",
+                            now_ms(),
+                            bo,
+                        );
+                        return;
+                    }
+                    let unused: Vec<&str> = ids
+                        .iter()
+                        .filter(|id| !db.belongs_to_a_file(id))
+                        .map(String::as_str)
+                        .collect();
+                    api.delete_documents_by_ids(&unused).await
+                }
+                Err(e) => Err(e),
             };
             match result {
                 Ok(r) => {
@@ -370,13 +469,16 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
         }
 
         PushOp::Rename => {
-            let Some(new_fp) = job.rename_to.clone() else {
+            let Some(queued_fp) = job.rename_to.clone() else {
                 tracing::warn!(filepath = %job.filepath, "push: rename without rename_to; dropping row");
                 db.push_queue_drop(&job.filepath);
                 return;
             };
             let remote_id = match job.remote_id.clone() {
                 Some(id) => Some(id),
+                None if job.content_ino.is_some() => {
+                    job.content_ino.and_then(|i| db.get_remote_id(i))
+                }
                 None => match api.list_documents(Some(&job.filepath)).await {
                     Ok(docs) => docs.into_iter().next().map(|d| d.id),
                     Err(e) => {
@@ -394,8 +496,8 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
             };
 
             let Some(remote_id) = remote_id else {
-                tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename target has no remote doc; nothing to do");
-                requeue_unsent_content(fs, &job, &new_fp, None);
+                tracing::debug!(old = %job.filepath, new = %queued_fp, "push: rename target has no remote doc; nothing to do");
+                requeue_unsent_content(fs, job.content_ino, &queued_fp, None);
                 db.push_queue_finalize_success(&job.filepath, now_ms());
                 db.push_notify().notify_one();
                 return;
@@ -405,22 +507,49 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
             // as PATCH.
             wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
 
-            let req = UpdateDocumentReq {
-                filepath: Some(new_fp.clone()),
-                content: None,
-                metadata: None,
-            };
-            match api.update_document(&remote_id, &req).await {
+            let new_fp = fs.rename_target(&remote_id, &queued_fp);
+            let mut sent_fp = &new_fp;
+            let mut renamed = rename_document(api, &remote_id, sent_fp).await;
+            if matches!(renamed, Err(ApiError::Conflict(_))) && queued_fp != new_fp {
+                sent_fp = &queued_fp;
+                renamed = rename_document(api, &remote_id, sent_fp).await;
+            }
+            if renamed.is_ok() {
+                wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
+            }
+            if renamed.is_ok()
+                && job.attempt < RENAME_AGAIN_MAX
+                && fs.rename_target(&remote_id, sent_fp) != *sent_fp
+            {
+                let bo = backoff_ms(job.attempt);
+                db.push_queue_finalize_failure(&job.filepath, "renamed again", now_ms(), bo);
+                return;
+            }
+            match renamed {
                 Ok(()) => {
                     tracing::debug!(old = %job.filepath, new = %new_fp, remote_id, "push: rename ok");
-                    wait_until_done(api, &remote_id, WAIT_DONE_MAX).await;
-                    requeue_unsent_content(fs, &job, &new_fp, Some(&remote_id));
+                    let source = renamed_file(db, &job, &remote_id);
+                    requeue_unsent_content(fs, source, &new_fp, Some(&remote_id));
+                    fs.remove_error_sibling(&new_fp);
                     db.push_queue_finalize_success(&job.filepath, now_ms());
+                    requeue_edit_missed_by_rename(fs, source, &new_fp, Some(&remote_id));
+                    db.push_notify().notify_one();
+                }
+                Err(ApiError::NotFound) => {
+                    // Deleted before the rename went out. Retrying can't succeed and would
+                    // hold back whatever now lives at the old path.
+                    tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename 404; document is gone");
+                    let source = renamed_file(db, &job, &remote_id);
+                    if mark_for_upload(db, source, &remote_id) {
+                        db.clear_remote_id_after_404(&job.filepath, &remote_id);
+                    }
+                    requeue_unsent_content(fs, source, &new_fp, None);
+                    db.push_queue_finalize_success(&job.filepath, now_ms());
+                    requeue_edit_missed_by_rename(fs, source, &new_fp, None);
                     db.push_notify().notify_one();
                 }
                 Err(ApiError::Rejected { status, body }) => {
-                    db.push_queue_poison(&job.filepath, status, &body, now_ms());
-                    tracing::warn!(filepath = %job.filepath, status, "push: rename poisoned");
+                    reject_rename(fs, &job.filepath, &new_fp, status, &body);
                 }
                 Err(e) => {
                     let bo = backoff_ms(job.attempt);
@@ -432,15 +561,30 @@ async fn process_job(fs: &Arc<SupermemoryFs>, job: crate::cache::db::PushJob) {
     }
 }
 
+/// False for an unedited empty file: it may never have been downloaded, so the deletion scan handles it.
+fn mark_for_upload(db: &crate::cache::db::Db, ino: Option<u64>, remote_id: &str) -> bool {
+    let clean = |ino: &u64| {
+        db.get_dirty_since(*ino).is_none() && db.get_remote_id(*ino).as_deref() == Some(remote_id)
+    };
+    let Some(ino) = ino.filter(clean) else {
+        return true;
+    };
+    if db.read_all_content(ino).is_empty() {
+        return false;
+    }
+    db.set_dirty_since(ino, Some(now_ms()));
+    true
+}
+
 /// A file saved and renamed before its upload went out: once the rename is
 /// through, queue the content under the new path.
 fn requeue_unsent_content(
     fs: &Arc<SupermemoryFs>,
-    job: &crate::cache::db::PushJob,
+    ino: Option<u64>,
     new_fp: &str,
     remote_id: Option<&str>,
 ) {
-    let Some(ino) = job.content_ino else {
+    let Some(ino) = ino else {
         return;
     };
     let db = fs.db();
@@ -452,6 +596,18 @@ fn requeue_unsent_content(
     }
     tracing::debug!(filepath = %new_fp, "push: queueing content that was waiting behind a rename");
     db.push_queue_upsert(new_fp, PushOp::Update, Some(ino), None, remote_id, now_ms());
+}
+
+/// An edit made while the rename was finishing is skipped by `push_queue_edit`.
+fn requeue_edit_missed_by_rename(
+    fs: &Arc<SupermemoryFs>,
+    ino: Option<u64>,
+    new_fp: &str,
+    remote_id: Option<&str>,
+) {
+    if ino.is_some_and(|ino| !fs.db().has_pending_push(ino)) {
+        requeue_unsent_content(fs, ino, new_fp, remote_id);
+    }
 }
 
 async fn process_binary_upload(
@@ -500,7 +656,7 @@ async fn process_binary_upload(
                 db.push_notify().notify_one();
             }
             Err(ApiError::Rejected { status, body }) => {
-                poison_with_sibling(fs, &job.filepath, status, &body);
+                poison_with_sibling(fs, &job.filepath, ino, status, &body);
             }
             Err(e) => {
                 let bo = backoff_ms(job.attempt);
@@ -528,7 +684,7 @@ async fn process_binary_upload(
             settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
         }
         Err(ApiError::Rejected { status, body }) => {
-            poison_with_sibling(fs, &job.filepath, status, &body);
+            poison_with_sibling(fs, &job.filepath, ino, status, &body);
         }
         Err(e) => {
             let bo = backoff_ms(job.attempt);

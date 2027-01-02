@@ -644,8 +644,8 @@ impl ApiClient {
     }
 
     /// Bulk delete documents by filepath prefix or exact match.
-    pub async fn delete_documents(&self, filepath: &str) -> Result<BulkDeleteResp, ApiError> {
-        let docs: Vec<Document> = self
+    pub async fn document_ids_at(&self, filepath: &str) -> Result<Vec<String>, ApiError> {
+        Ok(self
             .list_documents(Some(filepath))
             .await?
             .into_iter()
@@ -658,16 +658,8 @@ impl ApiClient {
                     }
                 })
             })
-            .collect();
-        let mut deleted_count = 0;
-        for batch in docs.chunks(100) {
-            let ids: Vec<&str> = batch.iter().map(|doc| doc.id.as_str()).collect();
-            deleted_count += self.delete_documents_by_ids(&ids).await?.deleted_count;
-        }
-        Ok(BulkDeleteResp {
-            success: true,
-            deleted_count,
-        })
+            .map(|doc| doc.id)
+            .collect())
     }
 
     pub async fn delete_documents_by_ids(&self, ids: &[&str]) -> Result<BulkDeleteResp, ApiError> {
