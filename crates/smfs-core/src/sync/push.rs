@@ -540,7 +540,9 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
                     // hold back whatever now lives at the old path.
                     tracing::debug!(old = %job.filepath, new = %new_fp, "push: rename 404; document is gone");
                     let source = renamed_file(db, &job, &remote_id);
-                    db.clear_remote_id_after_404(&job.filepath, &remote_id);
+                    if mark_for_upload(db, source, &remote_id) {
+                        db.clear_remote_id_after_404(&job.filepath, &remote_id);
+                    }
                     requeue_unsent_content(fs, source, &new_fp, None);
                     db.push_queue_finalize_success(&job.filepath, now_ms());
                     requeue_edit_missed_by_rename(fs, source, &new_fp, None);
@@ -557,6 +559,21 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
             }
         }
     }
+}
+
+/// False for an unedited empty file: it may never have been downloaded, so the deletion scan handles it.
+fn mark_for_upload(db: &crate::cache::db::Db, ino: Option<u64>, remote_id: &str) -> bool {
+    let clean = |ino: &u64| {
+        db.get_dirty_since(*ino).is_none() && db.get_remote_id(*ino).as_deref() == Some(remote_id)
+    };
+    let Some(ino) = ino.filter(clean) else {
+        return true;
+    };
+    if db.read_all_content(ino).is_empty() {
+        return false;
+    }
+    db.set_dirty_since(ino, Some(now_ms()));
+    true
 }
 
 /// A file saved and renamed before its upload went out: once the rename is
