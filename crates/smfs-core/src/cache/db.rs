@@ -940,14 +940,14 @@ impl Db {
         );
     }
 
-    /// Hand the row to the work waiting behind the rename, or poison it if there is none.
-    pub(crate) fn push_queue_reject_rename(
+    /// Hand the row to the work waiting behind it. Returns whether it was poisoned because there is none.
+    pub(crate) fn push_queue_reject(
         &self,
         filepath: &str,
         http_status: u16,
         reason: &str,
         now_ms: i64,
-    ) {
+    ) -> bool {
         let waiting = {
             let conn = self.conn.lock();
             conn.query_row(
@@ -962,6 +962,7 @@ impl Db {
         } else {
             self.push_queue_poison(filepath, http_status, reason, now_ms);
         }
+        !waiting
     }
 
     #[allow(dead_code)]

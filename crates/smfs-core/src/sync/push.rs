@@ -183,8 +183,20 @@ pub async fn run_push_worker(fs: Arc<SupermemoryFs>, mut shutdown: watch::Receiv
 /// localhost (typical 2-4s) and still bounded enough for production.
 const WAIT_DONE_MAX: Duration = Duration::from_secs(30);
 
-fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, status: u16, body: &str) {
-    fs.db().push_queue_poison(filepath, status, body, now_ms());
+/// The edit counts as made now: our own rename can move the server's timestamp past it, and a pull would undo it.
+fn poison_with_sibling(fs: &Arc<SupermemoryFs>, filepath: &str, ino: u64, status: u16, body: &str) {
+    let now = now_ms();
+    if !fs.db().push_queue_reject(filepath, status, body, now) {
+        fs.db().push_notify().notify_one();
+        return;
+    }
+    if fs
+        .db()
+        .get_dirty_since(ino)
+        .is_some_and(|since| since < now)
+    {
+        fs.db().set_dirty_since(ino, Some(now));
+    }
     let reason = format!(
         "smfs: server rejected this file (HTTP {}).\n\nreason: {}\n\nTo retry, delete this error file and re-copy the source.\n",
         status, body
@@ -225,8 +237,7 @@ async fn rename_document(
 
 /// Tell the user the server refused the new name, and let the file now at the old path go ahead.
 fn reject_rename(fs: &Arc<SupermemoryFs>, old_fp: &str, new_fp: &str, status: u16, body: &str) {
-    fs.db()
-        .push_queue_reject_rename(old_fp, status, body, now_ms());
+    fs.db().push_queue_reject(old_fp, status, body, now_ms());
     fs.db().push_notify().notify_one();
     let reason = format!(
         "smfs: server rejected this file name (HTTP {status}).\n\nreason: {body}\n\nThe server still has this file as {old_fp}. Rename it to a name the server accepts, for example one with an extension. Until then a new {old_fp} can't sync.\n"
@@ -307,7 +318,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
                         db.push_notify().notify_one();
                     }
                     Err(ApiError::Rejected { status, body }) => {
-                        poison_with_sibling(fs, &job.filepath, status, &body);
+                        poison_with_sibling(fs, &job.filepath, ino, status, &body);
                     }
                     Err(e) => {
                         let bo = backoff_ms(job.attempt);
@@ -376,7 +387,7 @@ async fn process_job(fs: &Arc<SupermemoryFs>, mut job: crate::cache::db::PushJob
                     }
                     Err(ApiError::Rejected { status, body }) => {
                         db.set_create_attempted(ino, false);
-                        poison_with_sibling(fs, &job.filepath, status, &body);
+                        poison_with_sibling(fs, &job.filepath, ino, status, &body);
                     }
                     Err(e) => {
                         let bo = backoff_ms(job.attempt);
@@ -628,7 +639,7 @@ async fn process_binary_upload(
                 db.push_notify().notify_one();
             }
             Err(ApiError::Rejected { status, body }) => {
-                poison_with_sibling(fs, &job.filepath, status, &body);
+                poison_with_sibling(fs, &job.filepath, ino, status, &body);
             }
             Err(e) => {
                 let bo = backoff_ms(job.attempt);
@@ -656,7 +667,7 @@ async fn process_binary_upload(
             settle_upload(fs, api, ino, &job.filepath, &resp.id, dirty_at_read).await;
         }
         Err(ApiError::Rejected { status, body }) => {
-            poison_with_sibling(fs, &job.filepath, status, &body);
+            poison_with_sibling(fs, &job.filepath, ino, status, &body);
         }
         Err(e) => {
             let bo = backoff_ms(job.attempt);
